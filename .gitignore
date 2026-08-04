@@ -1,0 +1,34 @@
+# Dependencies and generated releases
+/vendor/
+/build/
+/Upload/inc/plugins/mybb_mcp/vendor/
+
+# Test and analysis output
+/coverage/
+/.phpunit.cache/
+/.phpunit.result.cache
+/.phpstan.cache
+/.php-cs-fixer.cache
+/.cache/
+/phpunit.xml
+*.log
+
+# Local MyBB installations and fixtures
+/mybb_*/
+/mybb-test/
+
+# Local configuration and secrets
+/.env
+/.env.*
+!/.env.example
+/auth.json
+/composer.local.json
+/composer.phar
+
+# Editors, operating systems, and agent-local state
+/.idea/
+/.vscode/
+/.agents/
+/.codex/
+.DS_Store
+Thumbs.db

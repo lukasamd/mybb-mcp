@@ -1,0 +1,17 @@
+ARG PHP_VERSION=8.1
+
+FROM composer:2 AS composer_binary
+
+FROM php:${PHP_VERSION}-cli-alpine
+
+RUN apk add --no-cache bash git unzip zip
+
+COPY --from=composer_binary /usr/bin/composer /usr/local/bin/composer
+
+ENV COMPOSER_HOME=/tmp/composer \
+    HOME=/tmp
+
+WORKDIR /app
+
+ENTRYPOINT []
+CMD ["composer", "check"]

@@ -1,0 +1,55 @@
+{
+  "name": "mybb/mybb-mcp",
+  "description": "Remote Model Context Protocol server plugin for MyBB 1.8",
+  "license": "MIT",
+  "type": "project",
+  "authors": [
+    {
+      "name": "Lukasz Tkacz",
+      "homepage": "https://tkacz.pro",
+      "role": "Author"
+    }
+  ],
+  "require": {
+    "php": "^8.1",
+    "ext-fileinfo": "*",
+    "ext-json": "*",
+    "ext-openssl": "*",
+    "laminas/laminas-httphandlerrunner": "^2.12",
+    "mcp/sdk": "0.7.0",
+    "nyholm/psr7": "^1.8",
+    "nyholm/psr7-server": "^1.1"
+  },
+  "require-dev": {
+    "phpstan/phpstan": "^2.1",
+    "phpunit/phpunit": "^10.5"
+  },
+  "autoload": {
+    "psr-4": {
+      "MybbMcp\\": "Upload/inc/plugins/mybb_mcp/src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "MybbMcp\\Tests\\": "tests/"
+    }
+  },
+  "config": {
+    "platform": {
+      "php": "8.1.0"
+    },
+    "allow-plugins": {
+      "php-http/discovery": false,
+      "phpdocumentor/shim": true
+    },
+    "sort-packages": true
+  },
+  "scripts": {
+    "test": "phpunit",
+    "analyse": "phpstan analyse --memory-limit=1G",
+    "check": [
+      "@test",
+      "@analyse"
+    ]
+  }
+}

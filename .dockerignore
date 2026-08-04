@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+.codex
+.idea
+.vscode
+.phpunit.cache
+build
+coverage
+mybb_[0-9]*
+mybb-test
+vendor
+Upload/inc/plugins/mybb_mcp/vendor
+.env
+.env.*
+*.log

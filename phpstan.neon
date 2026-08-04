@@ -1,0 +1,17 @@
+parameters:
+    level: 8
+    paths:
+        - Upload/inc/plugins/mybb_mcp/src
+        - Upload/inc/plugins/mybb_mcp.php
+        - Upload/inc/tasks/mybb_mcp_cleanup.php
+        - tests
+    bootstrapFiles:
+        - tests/phpstan-bootstrap.php
+    excludePaths:
+        analyse:
+            - Upload/inc/plugins/mybb_mcp/vendor (?)
+            - tests/phpstan-bootstrap.php
+    treatPhpDocTypesAsCertain: false
+    universalObjectCratesClasses:
+        - MyBB
+        - session
