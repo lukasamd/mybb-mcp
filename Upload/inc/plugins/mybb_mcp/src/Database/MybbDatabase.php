@@ -128,6 +128,16 @@ final class MybbDatabase
         return (bool) $this->driver()->index_exists('mcp_'.$table, $index);
     }
 
+    public function columnExists(string $table, string $column): bool
+    {
+        return (bool) $this->driver()->field_exists($column, 'mcp_'.$table);
+    }
+
+    public function addColumn(string $table, string $column, string $definition): void
+    {
+        $this->driver()->add_column('mcp_'.$table, $column, $definition);
+    }
+
     public function dropTable(string $name): void
     {
         $this->driver()->drop_table('mcp_'.$name);

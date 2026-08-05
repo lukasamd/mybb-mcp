@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "bbeda0dbe683c937fa6b0b6468e8f9e0",
+    "content-hash": "f2930bb22df8dd968ba3528d8634314a",
     "packages": [
         {
             "name": "doctrine/deprecations",
@@ -3260,6 +3260,7 @@
     "prefer-lowest": false,
     "platform": {
         "php": "^8.1",
+        "ext-curl": "*",
         "ext-fileinfo": "*",
         "ext-json": "*",
         "ext-openssl": "*"

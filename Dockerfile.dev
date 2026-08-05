@@ -4,7 +4,8 @@ FROM composer:2 AS composer_binary
 
 FROM php:${PHP_VERSION}-cli-alpine
 
-RUN apk add --no-cache bash git unzip zip
+RUN apk add --no-cache bash git unzip zip \
+    && php -r 'exit(extension_loaded("curl") ? 0 : 1);'
 
 COPY --from=composer_binary /usr/bin/composer /usr/local/bin/composer
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-release_version="1.1.0"
+release_version="1.2.0"
 release_dir="$project_dir/build/mybb-mcp-$release_version"
 vendor_dir="$project_dir/build/runtime-vendor"
 archive_path="$project_dir/build/mybb-mcp-$release_version.zip"

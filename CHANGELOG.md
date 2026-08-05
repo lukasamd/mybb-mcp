@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Added Client ID Metadata Document (CIMD) discovery for public OAuth clients while retaining Dynamic Client Registration for backward compatibility.
+- Added strict HTTPS metadata retrieval with DNS/IP validation, DNS pinning, response-size and timeout bounds, exact redirect matching, and cache controls.
+- Added administrator controls for CIMD availability, an optional exact-host allowlist, and per-IP fetch limiting.
+- Added a portable metadata cache schema and cleanup, plus DCR/CIMD identity and cache details in ACP and User CP.
+- Added `ext-curl` with libcurl 7.61+ as a runtime requirement and updated the development image and CI matrix accordingly.
+- Added a fail-closed metadata revision barrier and request/code binding so concurrent security-relevant CIMD changes revoke outstanding authorization state and token families safely; authorization-code-only clients cannot obtain offline access.
+
 ## 1.1.0
 
 - Rebuilt the User CP connected-applications page with valid native MyBB layout, an icon, readable permission labels, localized dates, status and action columns, and a clearer empty state.

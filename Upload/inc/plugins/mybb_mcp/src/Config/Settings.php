@@ -44,6 +44,25 @@ final class Settings
         return self::bool('mybb_mcp_public_enabled', false);
     }
 
+    public static function cimdEnabled(): bool
+    {
+        return self::bool('mybb_mcp_cimd_enabled', true);
+    }
+
+    /** @return list<string> */
+    public static function cimdAllowedHosts(): array
+    {
+        return array_map(
+            static fn (string $host): string => str_starts_with($host, '[') ? trim($host, '[]') : $host,
+            self::normalizedHosts(self::value('mybb_mcp_cimd_allowed_hosts', '')),
+        );
+    }
+
+    public static function cimdFetchLimit(): int
+    {
+        return self::boundedInt('mybb_mcp_cimd_fetch_limit', 10, 1, 120);
+    }
+
     public static function toolEnabled(string $name): bool
     {
         return in_array($name, self::TOOL_NAMES, true)
@@ -83,7 +102,12 @@ final class Settings
     /** @return list<string> */
     public static function allowedHttpHosts(): array
     {
-        $value = self::value('mybb_mcp_allowed_http_hosts', '');
+        return self::normalizedHosts(self::value('mybb_mcp_allowed_http_hosts', ''));
+    }
+
+    /** @return list<string> */
+    private static function normalizedHosts(string $value): array
+    {
         $hosts = [];
 
         foreach (preg_split('/[\s,]+/', strtolower($value), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $host) {

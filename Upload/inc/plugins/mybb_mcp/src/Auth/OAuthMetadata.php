@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MybbMcp\Auth;
 
 use MybbMcp\Config\Scopes;
+use MybbMcp\Config\Settings;
 
 final class OAuthMetadata
 {
@@ -35,7 +36,7 @@ final class OAuthMetadata
     {
         $endpoint = self::issuer();
 
-        return [
+        $metadata = [
             'issuer' => $endpoint,
             'authorization_endpoint' => $endpoint.'?action=authorize',
             'token_endpoint' => $endpoint.'?action=token',
@@ -47,6 +48,12 @@ final class OAuthMetadata
             'token_endpoint_auth_methods_supported' => ['none'],
             'scopes_supported' => Scopes::all(),
         ];
+
+        if (Settings::cimdEnabled()) {
+            $metadata['client_id_metadata_document_supported'] = true;
+        }
+
+        return $metadata;
     }
 
     /** @return array<string, mixed> */
@@ -61,4 +68,3 @@ final class OAuthMetadata
         ];
     }
 }
-

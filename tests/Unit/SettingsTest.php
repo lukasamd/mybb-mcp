@@ -38,4 +38,28 @@ final class SettingsTest extends TestCase
 
         self::assertTrue(Settings::userInAllowedGroup(4, ''));
     }
+
+    public function testCimdDefaultsAreSecureAndUsable(): void
+    {
+        global $mybb;
+
+        $mybb = (object) ['settings' => []];
+
+        self::assertTrue(Settings::cimdEnabled());
+        self::assertSame([], Settings::cimdAllowedHosts());
+        self::assertSame(10, Settings::cimdFetchLimit());
+    }
+
+    public function testCimdHostsAndFetchLimitAreNormalizedAndBounded(): void
+    {
+        global $mybb;
+
+        $mybb = (object) ['settings' => [
+            'mybb_mcp_cimd_allowed_hosts' => ' CLIENT.EXAMPLE., invalid/path, metadata.example, [2001:db8::1] ',
+            'mybb_mcp_cimd_fetch_limit' => '9999',
+        ]];
+
+        self::assertSame(['client.example', 'metadata.example', '2001:db8::1'], Settings::cimdAllowedHosts());
+        self::assertSame(120, Settings::cimdFetchLimit());
+    }
 }

@@ -2,7 +2,7 @@
 
 ## Project
 
-MyBB MCP Server is a PHP 8.1+ plugin for MyBB 1.8.40. Version 1.1.0 exposes guest and OAuth-protected Streamable HTTP MCP endpoints while preserving native MyBB permissions and write behavior. Code and comments are English; UI language packs are English and Polish.
+MyBB MCP Server is a PHP 8.1+ plugin for MyBB 1.8.40. Version 1.2.0 exposes guest and OAuth-protected Streamable HTTP MCP endpoints while preserving native MyBB permissions and write behavior. Code and comments are English; UI language packs are English and Polish.
 
 Author: [Lukasz Tkacz](https://tkacz.pro).
 
@@ -21,6 +21,7 @@ Generated `vendor/`, `build/`, local MyBB copies, IDE files, caches, and secrets
 
 - `mcp.php` and `mcp-public.php` bootstrap `inc/init.php`, not `global.php`; MCP identity is loaded explicitly to avoid browser-session, online, and read-state side effects.
 - `mcp-oauth.php` uses the normal MyBB session for login and CSRF-protected consent. OAuth uses public dynamic clients, Authorization Code + PKCE S256, exact redirect URIs, hashed opaque tokens, rotating refresh tokens, and family revocation on reuse.
+- OAuth clients may use DCR or an HTTPS Client ID Metadata Document. CIMD retrieval uses cURL, public-address DNS validation and pinning, no redirects, bounded responses and cache TTLs; token exchange and validation never fetch remote metadata. Security changes use a persistent fail-closed revision barrier and bind authorization requests/codes to the active metadata hash.
 - Authenticated access requires an allowed primary **or additional** MyBB group. The ACP setting uses native `groupselect` (`-1` means all groups).
 - All forum reads must apply native forum/thread/post visibility, password-tree exclusion, moderation, own-thread, `cansearch`, and `unsearchable` rules.
 - Writes must go through MyBB `PostDataHandler`/`PMDataHandler`, require an idempotency key, rate limiting, and audit logging. Do not write forum or PM rows directly.

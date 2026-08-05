@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MybbMcp\Web;
 
 use MybbMcp\Auth\OAuthService;
+
 final class UserConnectionsController
 {
     public function handle(): void
@@ -25,6 +26,17 @@ final class UserConnectionsController
         $rows = [];
         foreach ($oauth->grantsForUser((int) $mybb->user['uid']) as $grant) {
             $name = htmlspecialchars_uni((string) ($grant['client_name'] ?: $grant['client_id']));
+            $clientIdUrl = isset($grant['client_id_url']) ? trim((string) $grant['client_id_url']) : '';
+            if ($clientIdUrl !== '') {
+                $client_details = '<small><strong>'.htmlspecialchars_uni((string) $lang->mybb_mcp_client_type_cimd).'</strong> &middot; <span style="word-break:break-all">'.htmlspecialchars_uni($clientIdUrl).'</span>';
+                $expiresAt = isset($grant['expires_at']) ? (int) $grant['expires_at'] : 0;
+                $cacheLabel = $expiresAt > TIME_NOW
+                    ? $lang->sprintf($lang->mybb_mcp_cimd_cached_until, my_date((string) $mybb->settings['dateformat'].' '.(string) $mybb->settings['timeformat'], $expiresAt))
+                    : $lang->mybb_mcp_cimd_cache_expired;
+                $client_details .= '<br />'.htmlspecialchars_uni((string) $cacheLabel).'</small>';
+            } else {
+                $client_details = '<small><strong>'.htmlspecialchars_uni((string) $lang->mybb_mcp_client_type_dcr).'</strong> &middot; '.htmlspecialchars_uni((string) $grant['client_id']).'</small>';
+            }
             $scopeLabels = [];
             foreach (preg_split('/\s+/', trim((string) $grant['scopes']), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $scope) {
                 $languageKey = 'mybb_mcp_scope_'.str_replace([':', '-'], '_', $scope);

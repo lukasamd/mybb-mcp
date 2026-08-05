@@ -32,7 +32,7 @@ function mybb_mcp_info(): array
         'website' => 'https://tkacz.pro',
         'author' => 'Lukasz Tkacz',
         'authorsite' => 'https://tkacz.pro',
-        'version' => '1.1.0',
+        'version' => '1.2.0',
         'compatibility' => '1840',
         'codename' => 'mybb_mcp',
     ];
@@ -55,6 +55,7 @@ function mybb_mcp_install(): void
 {
     global $cache;
 
+    mybb_mcp_require_runtime();
     require_once __DIR__.'/mybb_mcp/bootstrap.php';
 
     (new \MybbMcp\Database\SchemaInstaller(\MybbMcp\Database\MybbDatabase::fromGlobals()))->install();
@@ -66,9 +67,24 @@ function mybb_mcp_install(): void
 
 function mybb_mcp_activate(): void
 {
+    mybb_mcp_require_runtime();
     require_once __DIR__.'/mybb_mcp/bootstrap.php';
     mybb_mcp_upgrade();
     mybb_mcp_install_task(true);
+}
+
+function mybb_mcp_require_runtime(): void
+{
+    if (!extension_loaded('curl') || !function_exists('curl_init')) {
+        throw new RuntimeException('MyBB MCP 1.2.0 requires the PHP cURL extension.');
+    }
+    $curlVersion = curl_version();
+    if (!is_array($curlVersion) || (int) ($curlVersion['version_number'] ?? 0) < 0x073d00) {
+        throw new RuntimeException('MyBB MCP 1.2.0 requires libcurl 7.61.0 or newer.');
+    }
+    if (!function_exists('dns_get_record')) {
+        throw new RuntimeException('MyBB MCP 1.2.0 requires the PHP dns_get_record function for CIMD SSRF protection.');
+    }
 }
 
 function mybb_mcp_upgrade(): void
@@ -135,6 +151,9 @@ function mybb_mcp_setting_definitions(): array
     $settings = [
         ['name' => 'mybb_mcp_enabled', 'title' => 'Enable MCP server', 'description' => 'Enable all MCP and OAuth endpoints.', 'optionscode' => 'yesno', 'value' => '0'],
         ['name' => 'mybb_mcp_public_enabled', 'title' => 'Enable public endpoint', 'description' => 'Allow guest-readable forum data through mcp-public.php.', 'optionscode' => 'yesno', 'value' => '0'],
+        ['name' => 'mybb_mcp_cimd_enabled', 'title' => 'Enable CIMD', 'description' => 'Resolve OAuth clients from Client ID Metadata Documents hosted on public HTTPS origins.', 'optionscode' => 'yesno', 'value' => '1'],
+        ['name' => 'mybb_mcp_cimd_allowed_hosts', 'title' => 'Allowed CIMD hosts', 'description' => 'Optional comma-separated exact hostnames allowed for Client ID Metadata Documents. Leave empty to allow every public HTTPS host.', 'optionscode' => 'text', 'value' => ''],
+        ['name' => 'mybb_mcp_cimd_fetch_limit', 'title' => 'CIMD fetch limit', 'description' => 'Maximum Client ID Metadata Document fetch attempts per minute for an IP address.', 'optionscode' => 'numeric', 'value' => '10'],
         ['name' => 'mybb_mcp_allowed_http_hosts', 'title' => 'Additional HTTP hosts', 'description' => 'Optional comma-separated hostnames accepted by MCP endpoints behind a trusted reverse proxy. The MyBB Board URL host is always accepted.', 'optionscode' => 'text', 'value' => ''],
         ['name' => 'mybb_mcp_allowed_groups', 'title' => 'Allowed user groups', 'description' => 'Primary or additional user groups that may authorize MCP clients.', 'optionscode' => 'groupselect', 'value' => '2'],
         ['name' => 'mybb_mcp_access_token_ttl', 'title' => 'Access token lifetime', 'description' => 'Access token lifetime in seconds.', 'optionscode' => 'numeric', 'value' => '3600'],
@@ -166,7 +185,7 @@ function mybb_mcp_template_definitions(): array
     return [
         'mybb_mcp_usercp_nav' => '<tr><td class="trow1 smalltext"><a href="usercp.php?action=mybb_mcp" class="usercp_nav_item usercp_nav_options">{$lang->mybb_mcp_connections}</a></td></tr>',
         'mybb_mcp_usercp' => '<html><head><title>{$mybb->settings[\'bbname\']} - {$lang->mybb_mcp_connections}</title>{$headerinclude}</head><body>{$header}<table width="100%" border="0" align="center"><tr>{$usercpnav}<td valign="top"><table border="0" cellspacing="{$theme[\'borderwidth\']}" cellpadding="{$theme[\'tablespace\']}" class="tborder"><tr><td class="thead"><strong>{$lang->mybb_mcp_connections}</strong></td></tr><tr><td class="trow1 smalltext">{$lang->mybb_mcp_connections_description}</td></tr></table><br /><table border="0" cellspacing="{$theme[\'borderwidth\']}" cellpadding="{$theme[\'tablespace\']}" class="tborder"><tr><td class="tcat"><strong>{$lang->mybb_mcp_application}</strong></td><td class="tcat"><strong>{$lang->mybb_mcp_permissions}</strong></td><td class="tcat"><strong>{$lang->mybb_mcp_status}</strong></td><td class="tcat"><strong>{$lang->mybb_mcp_last_authorized}</strong></td><td class="tcat" width="120"><strong>{$lang->mybb_mcp_actions}</strong></td></tr>{$connection_rows}</table></td></tr></table>{$footer}</body></html>',
-        'mybb_mcp_usercp_connection' => '<tr><td class="trow1"><strong>{$name}</strong></td><td class="trow2 smalltext">{$scope_list}</td><td class="trow1">{$status}</td><td class="trow2 smalltext">{$updated}</td><td class="trow1" align="center">{$button}</td></tr>',
+        'mybb_mcp_usercp_connection' => '<tr><td class="trow1"><strong>{$name}</strong><br />{$client_details}</td><td class="trow2 smalltext">{$scope_list}</td><td class="trow1">{$status}</td><td class="trow2 smalltext">{$updated}</td><td class="trow1" align="center">{$button}</td></tr>',
     ];
 }
 
@@ -206,7 +225,7 @@ function mybb_mcp_install_task(bool $enabled): void
     $tid = (int) $db->fetch_field($query, 'tid');
     $task = [
         'title' => 'MyBB MCP cleanup',
-        'description' => 'Removes expired MCP sessions, OAuth records, rate limits, and idempotency keys.',
+        'description' => 'Removes expired MCP sessions, OAuth records and CIMD metadata, rate limits, and idempotency keys.',
         'file' => 'mybb_mcp_cleanup',
         'minute' => '17',
         'hour' => '*',

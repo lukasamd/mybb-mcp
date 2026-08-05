@@ -8,6 +8,7 @@ Created by [Lukasz Tkacz](https://tkacz.pro).
 
 - MyBB 1.8.40
 - PHP 8.1 or newer
+- PHP cURL extension backed by libcurl 7.61.0 or newer
 - MySQL/MariaDB, PostgreSQL, or SQLite supported by MyBB
 - HTTPS in production
 
@@ -23,6 +24,8 @@ The release ZIP contains all runtime dependencies. Composer is only needed when 
 6. Confirm that `https://forum.example/mcp.php` and `mcp-oauth.php` are reachable through the same canonical HTTPS origin as the configured MyBB Board URL.
 
 When a trusted reverse proxy such as Cloudflare presents a different `Host` header to PHP, add that exact hostname under **Additional HTTP hosts**. Enter hostnames only, separated by commas; do not include schemes or paths.
+
+Client ID Metadata Documents (CIMD) are enabled by default. Leave **Allowed CIMD hosts** empty to accept documents from every public HTTPS host, or enter an exact comma-separated host allowlist. The forum server must be able to resolve those names and make outbound HTTPS requests. Private, loopback, link-local, special-use, and mixed public/private DNS answers are rejected; redirects are not followed.
 
 Do not expose `mcp.php` through a different public hostname. OAuth tokens are bound to the exact resource URL derived from the MyBB Board URL.
 
@@ -40,6 +43,8 @@ For an upgrade, copy the new `Upload/` contents over the existing files, then de
 - `mcp-oauth.php?action=protected-resource-metadata` — protected resource metadata
 
 OAuth clients are public clients: no client secret is issued. Authorization Code requests require PKCE S256 and an exact registered redirect URI. Only HTTPS redirect URIs are accepted, except loopback HTTP addresses for native clients. Access and refresh tokens are stored only as SHA-256 hashes. Refresh tokens rotate, and reuse revokes the complete token family.
+
+Clients can register through DCR for backward compatibility or use an HTTPS Client ID Metadata Document as defined by `draft-ietf-oauth-client-id-metadata-document-02`. A CIMD client sends the document URL as its `client_id`; the JSON document must repeat that URL exactly and declare a public client using `token_endpoint_auth_method=none`. Metadata responses are limited to 5 KiB, validated before caching, and never fetched while exchanging or validating a token. Cache lifetimes are bounded to 5 minutes–24 hours (`no-store`/`no-cache` remain immediately stale). A security-relevant metadata change creates a fail-closed revision barrier, invalidates outstanding requests, codes, grants and token families, and only then makes the new metadata active.
 
 ## Scopes and tools
 
@@ -60,9 +65,9 @@ Password-protected forums and their descendants are never exposed through MCP, e
 
 ## User and administrator controls
 
-Users can inspect permissions and revoke authorized applications in **User CP → Connected applications**. Administrators can configure the endpoint and each tool, select authorizing primary or additional user groups through MyBB's native group selector, revoke dynamic clients, inspect grants, and review write audit entries in **ACP → Configuration → MyBB MCP Server**.
+Users can inspect permissions, DCR/CIMD identity details, and revoke authorized applications in **User CP → Connected applications**. Administrators can configure the endpoint and each tool, select authorizing primary or additional user groups through MyBB's native group selector, constrain CIMD hosts, revoke clients, inspect metadata cache status and grants, and review write audit entries in **ACP → Configuration → MyBB MCP Server**.
 
-The `mybb_mcp_cleanup` MyBB task removes expired protocol state. Deactivation disables the task and endpoints; uninstalling removes MCP tables, settings, templates, and the task.
+The `mybb_mcp_cleanup` MyBB task removes expired protocol state and stale, unreferenced CIMD metadata. Revoked CIMD records remain as tombstones and cannot be silently reactivated. Deactivation disables the task and endpoints; uninstalling removes MCP tables, settings, templates, and the task.
 
 ## Development
 

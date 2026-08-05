@@ -16,7 +16,9 @@ final class OAuthController
 {
     public function handle(): void
     {
-        global $mybb;
+        global $lang, $mybb;
+
+        $lang->load('mybb_mcp');
 
         header('Cache-Control: no-store');
         header('X-Content-Type-Options: nosniff');
@@ -101,7 +103,7 @@ final class OAuthController
             /** @var array<string, mixed> $parameters */
             $parameters = $_GET;
             unset($parameters['action'], $parameters['request']);
-            $requestToken = $oauth->createPendingRequest($parameters);
+            $requestToken = $oauth->createPendingRequest($parameters, (string) get_ip());
             header('Location: '.OAuthMetadata::issuer().'?action=authorize&request='.rawurlencode($requestToken), true, 302);
             exit;
         }
@@ -138,9 +140,18 @@ final class OAuthController
     /** @param array<string, mixed> $request */
     private function consent(string $requestToken, array $request): never
     {
-        global $mybb;
+        global $lang, $mybb;
 
         $client = htmlspecialchars((string) $request['client_name'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $protocolClientId = (string) ($request['protocol_client_id'] ?? $request['client_id']);
+        $clientId = htmlspecialchars($protocolClientId, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $clientHost = parse_url($protocolClientId, PHP_URL_HOST);
+        $redirectHost = parse_url((string) $request['redirect_uri'], PHP_URL_HOST);
+        $identity = '';
+        if (($request['client_type'] ?? 'dcr') === 'cimd') {
+            $identity = '<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_published_by, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').' <strong>'.htmlspecialchars(is_string($clientHost) ? $clientHost : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</strong><br><small><code>'.$clientId.'</code></small></p>';
+        }
+        $redirectNotice = '<p class="destination">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_return_to, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').' <strong>'.htmlspecialchars(is_string($redirectHost) ? $redirectHost : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</strong>.</p>';
         $token = htmlspecialchars($requestToken, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $postKey = htmlspecialchars((string) $mybb->post_code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $scopes = '';
@@ -148,7 +159,9 @@ final class OAuthController
             $scopes .= '<li><code>'.htmlspecialchars($scope, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</code></li>';
         }
         header('Content-Type: text/html; charset=utf-8');
-        echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize MCP connection</title><style>body{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#222}main{border:1px solid #ccc;border-radius:.6rem;padding:1.5rem}button{font:inherit;padding:.65rem 1rem;margin:.3rem}.approve{background:#176b36;color:#fff;border:0;border-radius:.3rem}</style></head><body><main><h1>Authorize MCP connection</h1><p><strong>'.$client.'</strong> is requesting access to your forum account.</p><p>Requested permissions:</p><ul>'.$scopes.'</ul><p>You can revoke this connection later in the User Control Panel.</p><form method="post" action="mcp-oauth.php?action=authorize"><input type="hidden" name="my_post_key" value="'.$postKey.'"><input type="hidden" name="request" value="'.$token.'"><button class="approve" name="decision" value="approve">Authorize</button><button name="decision" value="deny">Deny</button></form></main></body></html>';
+        $title = htmlspecialchars((string) $lang->mybb_mcp_oauth_authorize_title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $htmlLanguage = strtolower((string) $mybb->settings['bblanguage']) === 'polish' ? 'pl' : 'en';
+        echo '<!doctype html><html lang="'.$htmlLanguage.'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'.$title.'</title><style>body{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#222}main{border:1px solid #ccc;border-radius:.6rem;padding:1.5rem}code{overflow-wrap:anywhere}.destination{padding:.75rem;background:#f5f5f5;border-radius:.3rem}button{font:inherit;padding:.65rem 1rem;margin:.3rem}.approve{background:#176b36;color:#fff;border:0;border-radius:.3rem}</style></head><body><main><h1>'.$title.'</h1><p><strong>'.$client.'</strong> '.htmlspecialchars((string) $lang->mybb_mcp_oauth_requests_access, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p>'.$identity.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_requested_permissions, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><ul>'.$scopes.'</ul>'.$redirectNotice.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_revoke_later, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><form method="post" action="mcp-oauth.php?action=authorize"><input type="hidden" name="my_post_key" value="'.$postKey.'"><input type="hidden" name="request" value="'.$token.'"><button class="approve" name="decision" value="approve">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_authorize, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button><button name="decision" value="deny">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_deny, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button></form></main></body></html>';
         exit;
     }
 

@@ -25,6 +25,7 @@ final class PluginEntrypointTypingTest extends TestCase
         self::assertSame('array', (string) (new \ReflectionFunction('mybb_mcp_info'))->getReturnType());
         self::assertSame('bool', (string) (new \ReflectionFunction('mybb_mcp_is_installed'))->getReturnType());
         self::assertSame('void', (string) (new \ReflectionFunction('mybb_mcp_install'))->getReturnType());
+        self::assertSame('void', (string) (new \ReflectionFunction('mybb_mcp_require_runtime'))->getReturnType());
 
         $installTask = new \ReflectionFunction('mybb_mcp_install_task');
         self::assertSame('bool', (string) $installTask->getParameters()[0]->getType());
@@ -38,6 +39,8 @@ final class PluginEntrypointTypingTest extends TestCase
         self::assertNotEmpty(array_filter($definitions, static fn (array $setting): bool => $setting['name'] === 'mybb_mcp_tool_search_threads'));
         $allowedGroups = array_values(array_filter($definitions, static fn (array $setting): bool => $setting['name'] === 'mybb_mcp_allowed_groups'));
         self::assertSame('groupselect', $allowedGroups[0]['optionscode']);
+        $cimdEnabled = array_values(array_filter($definitions, static fn (array $setting): bool => $setting['name'] === 'mybb_mcp_cimd_enabled'));
+        self::assertSame('1', $cimdEnabled[0]['value']);
         self::assertSame(range(1, count($definitions)), array_column($definitions, 'disporder'));
     }
 }

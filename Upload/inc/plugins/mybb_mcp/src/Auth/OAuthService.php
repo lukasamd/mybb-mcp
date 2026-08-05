@@ -26,20 +26,20 @@ final class OAuthService
     }
 
     /** @param array<string, mixed> $parameters */
-    public function createPendingRequest(array $parameters): string
+    public function createPendingRequest(array $parameters, string $rateLimitIdentity): string
     {
         if (self::stringParameter($parameters, 'response_type') !== 'code') {
             throw new OAuthException('unsupported_response_type', 'Only response_type=code is supported.');
         }
 
-        $clientId = trim(self::stringParameter($parameters, 'client_id'));
-        $client = $this->clients->find($clientId);
+        $protocolClientId = self::stringParameter($parameters, 'client_id');
+        $client = $this->clients->resolveForAuthorization($protocolClientId, $rateLimitIdentity);
         if ($client === null) {
             throw new OAuthException('invalid_request', 'The OAuth client is invalid.');
         }
 
         $redirectUri = self::stringParameter($parameters, 'redirect_uri');
-        if (!$this->clients->allowsRedirect($client, $redirectUri)) {
+        if (!$client->allowsRedirect($redirectUri)) {
             throw new OAuthException('invalid_request', 'The redirect URI is not registered for this client.');
         }
 
@@ -60,7 +60,7 @@ final class OAuthService
 
         $scopeValue = self::stringParameter($parameters, 'scope');
         $requestedScopes = Scopes::normalize($scopeValue);
-        $clientScopes = Scopes::normalize((string) $client['requested_scopes']);
+        $clientScopes = $client->requestedScopes;
         if (!Scopes::isValid($scopeValue) || array_diff($requestedScopes, $clientScopes) !== []) {
             throw new OAuthException('invalid_scope', 'The requested scope is invalid for this client.');
         }
@@ -69,7 +69,8 @@ final class OAuthService
         $now = Clock::now();
         $this->database->insert('oauth_requests', [
             'request_hash' => self::hashToken($requestToken),
-            'client_id' => $clientId,
+            'client_id' => $client->key,
+            'client_revision' => $client->revision,
             'redirect_uri' => $redirectUri,
             'state_value' => $state,
             'scopes' => self::scopeString($requestedScopes),
@@ -79,6 +80,10 @@ final class OAuthService
             'expires_at' => $now + 600,
             'used_at' => 0,
         ]);
+        if (!$this->currentRevisionMatches($client->key, $client->revision)) {
+            $this->database->update('oauth_requests', ['used_at' => $now], "request_hash='".$this->database->escape(self::hashToken($requestToken))."' AND used_at=0");
+            throw new OAuthException('invalid_request', 'The client metadata changed during authorization.');
+        }
 
         return $requestToken;
     }
@@ -87,15 +92,20 @@ final class OAuthService
     public function pendingRequest(string $requestToken): array
     {
         $query = $this->database->select(
-            'mcp_oauth_requests r LEFT JOIN '.TABLE_PREFIX.'mcp_oauth_clients c ON (c.client_id=r.client_id)',
-            'r.*, c.client_name, c.revoked_at AS client_revoked_at',
+            'mcp_oauth_requests r',
+            'r.*',
             "r.request_hash='".$this->database->escape(self::hashToken($requestToken))."'",
             ['limit' => 1],
         );
         $request = $this->database->fetchOne($query);
-        if ($request === null || (int) $request['used_at'] !== 0 || (int) $request['expires_at'] <= Clock::now() || (int) $request['client_revoked_at'] !== 0) {
+        $client = $request === null ? null : $this->clients->findByInternalKey((string) $request['client_id']);
+        if ($request === null || $client === null || !$this->revisionMatches($client, (string) $request['client_revision'])
+            || (int) $request['used_at'] !== 0 || (int) $request['expires_at'] <= Clock::now()) {
             throw new OAuthException('invalid_request', 'The authorization request is invalid or has expired.');
         }
+        $request['client_name'] = $client->name;
+        $request['protocol_client_id'] = $client->protocolId;
+        $request['client_type'] = $client->cimd ? 'cimd' : 'dcr';
 
         return $request;
     }
@@ -117,6 +127,9 @@ final class OAuthService
         if ($this->database->affectedRows() !== 1) {
             throw new OAuthException('invalid_request', 'The authorization request has already been used.');
         }
+        if (!$this->currentRevisionMatches((string) $request['client_id'], (string) $request['client_revision'])) {
+            throw new OAuthException('invalid_request', 'The client metadata changed during authorization.');
+        }
 
         if (!$approved) {
             return self::appendQuery((string) $request['redirect_uri'], [
@@ -131,6 +144,7 @@ final class OAuthService
             'code_hash' => self::hashToken($code),
             'grant_id' => $grantId,
             'client_id' => (string) $request['client_id'],
+            'client_revision' => (string) $request['client_revision'],
             'uid' => $userId,
             'redirect_uri' => (string) $request['redirect_uri'],
             'scopes' => (string) $request['scopes'],
@@ -140,6 +154,11 @@ final class OAuthService
             'expires_at' => $now + 300,
             'consumed_at' => 0,
         ]);
+        if (!$this->currentRevisionMatches((string) $request['client_id'], (string) $request['client_revision'])) {
+            $this->database->update('oauth_codes', ['consumed_at' => $now], "code_hash='".$this->database->escape(self::hashToken($code))."' AND consumed_at=0");
+            $this->revokeGrant($grantId, $userId);
+            throw new OAuthException('invalid_request', 'The client metadata changed during authorization.');
+        }
 
         return self::appendQuery((string) $request['redirect_uri'], [
             'code' => $code,
@@ -176,8 +195,11 @@ final class OAuthService
 
         $family = $this->one('mcp_oauth_families', 'family_id', (string) $token['family_id']);
         $grant = $this->one('mcp_oauth_grants', 'grant_id', (string) $token['grant_id']);
-        $client = $this->clients->find((string) $token['client_id']);
+        $client = $this->clients->findByInternalKey((string) $token['client_id']);
         if ($family === null || $grant === null || $client === null
+            || !$this->revisionMatches($client, (string) $token['client_revision'])
+            || !hash_equals((string) $token['client_revision'], (string) $family['client_revision'])
+            || !hash_equals((string) $token['client_revision'], (string) $grant['client_revision'])
             || (int) $family['revoked_at'] !== 0 || (int) $family['expires_at'] <= $now
             || (int) $grant['revoked_at'] !== 0 || !$this->userMayAuthorize((int) $token['uid'])
             || !hash_equals(OAuthMetadata::resource(), (string) $token['resource_uri'])) {
@@ -186,6 +208,9 @@ final class OAuthService
 
         $this->database->update('oauth_access_tokens', ['last_used_at' => $now], "token_hash='".$this->database->escape((string) $token['token_hash'])."'");
         $this->database->update('oauth_clients', ['last_used_at' => $now], "client_id='".$this->database->escape((string) $token['client_id'])."'");
+        if (CimdClientResolver::isInternalKey((string) $token['client_id'])) {
+            $this->database->update('oauth_cimd_clients', ['last_used_at' => $now], "client_key='".$this->database->escape((string) $token['client_id'])."'");
+        }
 
         return $token;
     }
@@ -235,8 +260,8 @@ final class OAuthService
     public function grantsForUser(int $userId): array
     {
         $query = $this->database->select(
-            'mcp_oauth_grants g LEFT JOIN '.TABLE_PREFIX.'mcp_oauth_clients c ON (c.client_id=g.client_id)',
-            'g.*, c.client_name',
+            'mcp_oauth_grants g LEFT JOIN '.TABLE_PREFIX.'mcp_oauth_clients c ON (c.client_id=g.client_id) LEFT JOIN '.TABLE_PREFIX.'mcp_oauth_cimd_clients cm ON (cm.client_key=g.client_id)',
+            'g.*, c.client_name, cm.client_id_url, cm.fetched_at, cm.expires_at',
             'g.uid='.(int) $userId,
             ['order_by' => 'g.updated_at', 'order_dir' => 'DESC'],
         );
@@ -249,8 +274,9 @@ final class OAuthService
      */
     private function exchangeCode(array $parameters): array
     {
-        $clientId = self::stringParameter($parameters, 'client_id');
-        if ($this->clients->find($clientId) === null) {
+        $protocolClientId = self::stringParameter($parameters, 'client_id');
+        $client = $this->clients->resolveProtocolId($protocolClientId);
+        if ($client === null) {
             throw new OAuthException('invalid_client', 'The OAuth client is invalid.', 401);
         }
 
@@ -260,7 +286,8 @@ final class OAuthService
         if ($record === null || (int) $record['consumed_at'] !== 0 || (int) $record['expires_at'] <= $now) {
             throw new OAuthException('invalid_grant', 'The authorization code is invalid or expired.');
         }
-        if (!hash_equals((string) $record['client_id'], $clientId)
+        if (!hash_equals((string) $record['client_id'], $client->key)
+            || !$this->revisionMatches($client, (string) $record['client_revision'])
             || !hash_equals((string) $record['redirect_uri'], self::stringParameter($parameters, 'redirect_uri'))
             || !hash_equals((string) $record['resource_uri'], self::stringParameter($parameters, 'resource'))
             || !Pkce::verify(self::stringParameter($parameters, 'code_verifier'), (string) $record['code_challenge'])) {
@@ -276,7 +303,8 @@ final class OAuthService
         $this->database->insert('oauth_families', [
             'family_id' => $familyId,
             'grant_id' => (string) $record['grant_id'],
-            'client_id' => $clientId,
+            'client_id' => $client->key,
+            'client_revision' => (string) $record['client_revision'],
             'uid' => (int) $record['uid'],
             'resource_uri' => (string) $record['resource_uri'],
             'created_at' => $now,
@@ -285,7 +313,13 @@ final class OAuthService
             'revoke_reason' => '',
         ]);
 
-        return $this->issueTokenSet($record, $familyId);
+        $tokens = $this->issueTokenSet($record, $familyId);
+        if (!$this->currentRevisionMatches($client->key, (string) $record['client_revision'])) {
+            $this->revokeFamily($familyId, 'metadata_changed');
+            throw new OAuthException('invalid_grant', 'The client metadata changed during token issuance.');
+        }
+
+        return $tokens;
     }
 
     /** @param array<string, mixed> $parameters
@@ -304,15 +338,20 @@ final class OAuthService
             $this->revokeFamily((string) $record['family_id'], 'refresh_reuse');
             throw new OAuthException('invalid_grant', 'Refresh token reuse was detected.');
         }
+        $client = $this->clients->resolveProtocolId(self::stringParameter($parameters, 'client_id'));
         if ((int) $record['expires_at'] <= $now
-            || !hash_equals((string) $record['client_id'], self::stringParameter($parameters, 'client_id'))
+            || $client === null
+            || !hash_equals((string) $record['client_id'], $client->key)
+            || !$this->revisionMatches($client, (string) $record['client_revision'])
             || !hash_equals((string) $record['resource_uri'], self::stringParameter($parameters, 'resource'))) {
             throw new OAuthException('invalid_grant', 'The refresh token is expired or has an invalid binding.');
         }
 
         $family = $this->one('mcp_oauth_families', 'family_id', (string) $record['family_id']);
         $grant = $this->one('mcp_oauth_grants', 'grant_id', (string) $record['grant_id']);
-        if ($family === null || $grant === null || $this->clients->find((string) $record['client_id']) === null
+        if ($family === null || $grant === null || $this->clients->findByInternalKey((string) $record['client_id']) === null
+            || !hash_equals((string) $record['client_revision'], (string) $family['client_revision'])
+            || !hash_equals((string) $record['client_revision'], (string) $grant['client_revision'])
             || (int) $family['revoked_at'] !== 0 || (int) $family['expires_at'] <= $now
             || (int) $grant['revoked_at'] !== 0 || !$this->userMayAuthorize((int) $record['uid'])) {
             throw new OAuthException('invalid_grant', 'The authorization grant is no longer active.');
@@ -326,7 +365,13 @@ final class OAuthService
 
         $this->database->update('oauth_access_tokens', ['revoked_at' => $now], "family_id='".$this->database->escape((string) $record['family_id'])."' AND revoked_at=0");
 
-        return $this->issueTokenSet($record, (string) $record['family_id'], (string) $record['token_hash']);
+        $tokens = $this->issueTokenSet($record, (string) $record['family_id'], (string) $record['token_hash']);
+        if (!$this->currentRevisionMatches($client->key, $client->revision)) {
+            $this->revokeFamily((string) $record['family_id'], 'metadata_changed');
+            throw new OAuthException('invalid_grant', 'The client metadata changed during token issuance.');
+        }
+
+        return $tokens;
     }
 
     /** @param array<string, mixed> $source
@@ -342,6 +387,7 @@ final class OAuthService
             'family_id' => $familyId,
             'grant_id' => (string) $source['grant_id'],
             'client_id' => (string) $source['client_id'],
+            'client_revision' => (string) $source['client_revision'],
             'uid' => (int) $source['uid'],
             'scopes' => self::scopeString($scopes),
             'resource_uri' => (string) $source['resource_uri'],
@@ -365,6 +411,7 @@ final class OAuthService
                 'family_id' => $familyId,
                 'grant_id' => (string) $source['grant_id'],
                 'client_id' => (string) $source['client_id'],
+                'client_revision' => (string) $source['client_revision'],
                 'uid' => (int) $source['uid'],
                 'scopes' => self::scopeString($scopes),
                 'resource_uri' => (string) $source['resource_uri'],
@@ -383,7 +430,7 @@ final class OAuthService
     /** @param array<string, mixed> $request */
     private function upsertGrant(array $request, int $userId): string
     {
-        $where = "uid=".$userId." AND client_id='".$this->database->escape((string) $request['client_id'])."' AND resource_uri='".$this->database->escape((string) $request['resource_uri'])."' AND revoked_at=0";
+        $where = "uid=".$userId." AND client_id='".$this->database->escape((string) $request['client_id'])."' AND client_revision='".$this->database->escape((string) $request['client_revision'])."' AND resource_uri='".$this->database->escape((string) $request['resource_uri'])."' AND revoked_at=0";
         $query = $this->database->select('mcp_oauth_grants', '*', $where, ['limit' => 1]);
         $grant = $this->database->fetchOne($query);
         $now = Clock::now();
@@ -399,6 +446,7 @@ final class OAuthService
         $this->database->insert('oauth_grants', [
             'grant_id' => $grantId,
             'client_id' => (string) $request['client_id'],
+            'client_revision' => (string) $request['client_revision'],
             'uid' => $userId,
             'scopes' => (string) $request['scopes'],
             'resource_uri' => (string) $request['resource_uri'],
@@ -440,6 +488,19 @@ final class OAuthService
         $query = $this->database->select($table, '*', $column."='".$this->database->escape($value)."'", ['limit' => 1]);
 
         return $this->database->fetchOne($query);
+    }
+
+    /** @phpstan-impure */
+    private function currentRevisionMatches(string $clientKey, string $expected): bool
+    {
+        $client = $this->clients->findByInternalKey($clientKey);
+
+        return $client !== null && $this->revisionMatches($client, $expected);
+    }
+
+    private function revisionMatches(ResolvedClient $client, string $expected): bool
+    {
+        return !$client->cimd || ($expected !== '' && hash_equals($client->revision, $expected));
     }
 
     /** @param list<string> $scopes */

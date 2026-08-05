@@ -60,14 +60,30 @@ if ($view === 'overview') {
     foreach ([$lang->mybb_mcp_client, $lang->mybb_mcp_scopes, $lang->mybb_mcp_created, $lang->mybb_mcp_status, $lang->mybb_mcp_actions] as $heading) {
         $table->construct_header($heading);
     }
-    $query = $db->simple_select('mcp_oauth_clients', '*', '', ['order_by' => 'created_at', 'order_dir' => 'DESC', 'limit' => 200]);
+    $query = $db->query('SELECT c.*, cm.client_id_url, cm.fetched_at, cm.expires_at FROM '.TABLE_PREFIX.'mcp_oauth_clients c LEFT JOIN '.TABLE_PREFIX.'mcp_oauth_cimd_clients cm ON (cm.client_key=c.client_id) ORDER BY c.created_at DESC LIMIT 200');
     $rowCount = 0;
     while ($client = $db->fetch_array($query)) {
         ++$rowCount;
-        $table->construct_cell(htmlspecialchars_uni($client['client_name']).'<br><small>'.htmlspecialchars_uni($client['client_id']).'</small>');
+        $isCimd = trim((string) $client['client_id_url']) !== '';
+        $clientType = $isCimd ? $lang->mybb_mcp_client_type_cimd : $lang->mybb_mcp_client_type_dcr;
+        $presentedClientId = $isCimd ? (string) $client['client_id_url'] : (string) $client['client_id'];
+        $table->construct_cell(htmlspecialchars_uni($client['client_name']).'<br><small><strong>'.htmlspecialchars_uni($clientType).'</strong> &middot; <span style="word-break:break-all">'.htmlspecialchars_uni($presentedClientId).'</span></small>');
         $table->construct_cell(htmlspecialchars_uni($client['requested_scopes']));
         $table->construct_cell(htmlspecialchars_uni(\MybbMcp\Mybb\Formats::date($client['created_at']) ?? ''));
-        $table->construct_cell($client['revoked_at'] ? $lang->mybb_mcp_inactive : $lang->mybb_mcp_active);
+        $clientStatus = $client['revoked_at'] ? $lang->mybb_mcp_inactive : $lang->mybb_mcp_active;
+        if ($isCimd) {
+            $fetched = \MybbMcp\Mybb\Formats::date($client['fetched_at']);
+            $expires = \MybbMcp\Mybb\Formats::date($client['expires_at']);
+            $cacheStatus = (int) $client['expires_at'] > TIME_NOW
+                ? $lang->sprintf($lang->mybb_mcp_cimd_cached_until, $expires ?? '&mdash;')
+                : $lang->mybb_mcp_cimd_cache_expired;
+            $clientStatus .= '<br><small>'.htmlspecialchars_uni($cacheStatus);
+            if ($fetched !== null) {
+                $clientStatus .= '<br>'.htmlspecialchars_uni($lang->sprintf($lang->mybb_mcp_cimd_fetched_at, $fetched));
+            }
+            $clientStatus .= '</small>';
+        }
+        $table->construct_cell($clientStatus);
         $form = '';
         if (!$client['revoked_at']) {
             $form = '<form method="post" action="index.php?module=config-mybb_mcp&amp;action=revoke_client"><input type="hidden" name="my_post_key" value="'.htmlspecialchars_uni($mybb->post_code).'"><input type="hidden" name="client_id" value="'.htmlspecialchars_uni($client['client_id']).'"><button type="submit">'.$lang->mybb_mcp_revoke.'</button></form>';
