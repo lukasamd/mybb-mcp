@@ -9,7 +9,7 @@ use Mcp\Server\Transport\Http\OAuth\AuthorizationTokenValidatorInterface;
 use MybbMcp\Auth\OAuthException;
 use MybbMcp\Auth\OAuthService;
 
-final class OpaqueTokenValidator implements AuthorizationTokenValidatorInterface
+final class AccessTokenValidator implements AuthorizationTokenValidatorInterface
 {
     /** @var array<string, mixed>|null */
     private ?array $token = null;
@@ -39,4 +39,3 @@ final class OpaqueTokenValidator implements AuthorizationTokenValidatorInterface
         return $this->token;
     }
 }
-

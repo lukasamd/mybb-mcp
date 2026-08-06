@@ -26,7 +26,7 @@ final class ServerFactory
         $account = new AccountTools($access);
         $write = new WriteTools($context, $access, $account, $database);
         $builder = Server::builder()
-            ->setServerInfo('MyBB MCP Server', '1.2.0')
+            ->setServerInfo('MyBB MCP Server', '2.0.0')
             ->setInstructions('Use list tools before detail tools. list_threads defaults to most recently active threads. Content fields ending in _mycode contain raw MyBB MyCode. Read tools never mark content as read.')
             ->setSession(new MybbSessionStore($database, $ownerHash), gcProbability: 1, gcDivisor: 100);
 

@@ -32,7 +32,7 @@ function mybb_mcp_info(): array
         'website' => 'https://tkacz.pro',
         'author' => 'Lukasz Tkacz',
         'authorsite' => 'https://tkacz.pro',
-        'version' => '1.2.0',
+        'version' => '2.0.0',
         'compatibility' => '1840',
         'codename' => 'mybb_mcp',
     ];
@@ -58,7 +58,9 @@ function mybb_mcp_install(): void
     mybb_mcp_require_runtime();
     require_once __DIR__.'/mybb_mcp/bootstrap.php';
 
-    (new \MybbMcp\Database\SchemaInstaller(\MybbMcp\Database\MybbDatabase::fromGlobals()))->install();
+    $database = \MybbMcp\Database\MybbDatabase::fromGlobals();
+    (new \MybbMcp\Database\SchemaInstaller($database))->install();
+    mybb_mcp_prepare_token_encryption($database);
     mybb_mcp_sync_configuration();
     mybb_mcp_install_task(false);
     rebuild_settings();
@@ -75,23 +77,38 @@ function mybb_mcp_activate(): void
 
 function mybb_mcp_require_runtime(): void
 {
+    if (!extension_loaded('mbstring')) {
+        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP mbstring extension.');
+    }
+    if (!extension_loaded('openssl') || !in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
+        throw new RuntimeException('MyBB MCP 2.0.0 requires OpenSSL with AES-256-GCM support.');
+    }
     if (!extension_loaded('curl') || !function_exists('curl_init')) {
-        throw new RuntimeException('MyBB MCP 1.2.0 requires the PHP cURL extension.');
+        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP cURL extension.');
     }
     $curlVersion = curl_version();
     if (!is_array($curlVersion) || (int) ($curlVersion['version_number'] ?? 0) < 0x073d00) {
-        throw new RuntimeException('MyBB MCP 1.2.0 requires libcurl 7.61.0 or newer.');
+        throw new RuntimeException('MyBB MCP 2.0.0 requires libcurl 7.61.0 or newer.');
     }
     if (!function_exists('dns_get_record')) {
-        throw new RuntimeException('MyBB MCP 1.2.0 requires the PHP dns_get_record function for CIMD SSRF protection.');
+        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP dns_get_record function for CIMD SSRF protection.');
     }
 }
 
 function mybb_mcp_upgrade(): void
 {
-    (new \MybbMcp\Database\SchemaInstaller(\MybbMcp\Database\MybbDatabase::fromGlobals()))->install();
+    $database = \MybbMcp\Database\MybbDatabase::fromGlobals();
+    (new \MybbMcp\Database\SchemaInstaller($database))->install();
+    mybb_mcp_prepare_token_encryption($database);
     mybb_mcp_sync_configuration();
     rebuild_settings();
+}
+
+function mybb_mcp_prepare_token_encryption(\MybbMcp\Database\MybbDatabase $database): void
+{
+    if (\MybbMcp\Auth\JweKeyStore::fromGlobals()->ensure()) {
+        (new \MybbMcp\Auth\OAuthTokenMigration($database))->invalidateForNewKey();
+    }
 }
 
 function mybb_mcp_sync_configuration(): void

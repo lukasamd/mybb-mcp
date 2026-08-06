@@ -27,6 +27,10 @@ final class PluginEntrypointTypingTest extends TestCase
         self::assertSame('void', (string) (new \ReflectionFunction('mybb_mcp_install'))->getReturnType());
         self::assertSame('void', (string) (new \ReflectionFunction('mybb_mcp_require_runtime'))->getReturnType());
 
+        $prepareEncryption = new \ReflectionFunction('mybb_mcp_prepare_token_encryption');
+        self::assertSame(\MybbMcp\Database\MybbDatabase::class, (string) $prepareEncryption->getParameters()[0]->getType());
+        self::assertSame('void', (string) $prepareEncryption->getReturnType());
+
         $installTask = new \ReflectionFunction('mybb_mcp_install_task');
         self::assertSame('bool', (string) $installTask->getParameters()[0]->getType());
         self::assertSame('void', (string) $installTask->getReturnType());

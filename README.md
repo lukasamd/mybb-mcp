@@ -8,6 +8,7 @@ Created by [Lukasz Tkacz](https://tkacz.pro).
 
 - MyBB 1.8.40
 - PHP 8.1 or newer
+- PHP mbstring and OpenSSL extensions (with AES-256-GCM support)
 - PHP cURL extension backed by libcurl 7.61.0 or newer
 - MySQL/MariaDB, PostgreSQL, or SQLite supported by MyBB
 - HTTPS in production
@@ -23,13 +24,21 @@ The release ZIP contains all runtime dependencies. Composer is only needed when 
 5. Select allowed user groups, review every tool toggle, then enable the server. Enable the public endpoint only if guest access is intended.
 6. Confirm that `https://forum.example/mcp.php` and `mcp-oauth.php` are reachable through the same canonical HTTPS origin as the configured MyBB Board URL.
 
+Installation creates a persistent JWE keyring in `inc/mybb_mcp-secrets/`. The directory contains Apache and IIS access-denial rules and the keyring itself is a guarded PHP file; keep the whole directory outside backups published through the web. For stricter separation, define an absolute directory outside the document root in `inc/config.php` before installing or activating the plugin:
+
+```php
+define('MYBB_MCP_KEY_DIRECTORY', '/srv/mybb-secrets/mybb-mcp');
+```
+
+The PHP process must be able to create or write that directory. Back up the generated `jwe-keyring.php` securely together with the database. Never copy a keyring between unrelated forums.
+
 When a trusted reverse proxy such as Cloudflare presents a different `Host` header to PHP, add that exact hostname under **Additional HTTP hosts**. Enter hostnames only, separated by commas; do not include schemes or paths.
 
 Client ID Metadata Documents (CIMD) are enabled by default. Leave **Allowed CIMD hosts** empty to accept documents from every public HTTPS host, or enter an exact comma-separated host allowlist. The forum server must be able to resolve those names and make outbound HTTPS requests. Private, loopback, link-local, special-use, and mixed public/private DNS answers are rejected; redirects are not followed.
 
 Do not expose `mcp.php` through a different public hostname. OAuth tokens are bound to the exact resource URL derived from the MyBB Board URL.
 
-For an upgrade, copy the new `Upload/` contents over the existing files, then deactivate and activate the plugin once. Do not uninstall it: activation runs the idempotent migration and preserves settings, clients, grants, and tokens.
+For an upgrade, copy the new `Upload/` contents over the existing files, then deactivate and activate the plugin once. Do not uninstall it: activation runs the idempotent migration and preserves settings, clients and grants. Upgrading from 1.x to 2.0.0 creates the JWE keyring and revokes all existing access and refresh token families, so clients must authorize again.
 
 ## Endpoints
 
@@ -42,7 +51,7 @@ For an upgrade, copy the new `Upload/` contents over the existing files, then de
 - `mcp-oauth.php?action=authorization-server-metadata` — authorization server metadata
 - `mcp-oauth.php?action=protected-resource-metadata` — protected resource metadata
 
-OAuth clients are public clients: no client secret is issued. Authorization Code requests require PKCE S256 and an exact registered redirect URI. Only HTTPS redirect URIs are accepted, except loopback HTTP addresses for native clients. Access and refresh tokens are stored only as SHA-256 hashes. Refresh tokens rotate, and reuse revokes the complete token family.
+OAuth clients are public clients: no client secret is issued. Authorization Code requests require PKCE S256 and an exact registered redirect URI. Only HTTPS redirect URIs are accepted, except loopback HTTP addresses for native clients. Access and refresh tokens use compact JWE with `dir` and `A256GCM`, separate keys and authenticated issuer, audience, client, grant, family, scope and lifetime claims. The database stores only SHA-256 digests of random token identifiers and remains authoritative for revocation and current permissions. Refresh tokens rotate, and reuse revokes the complete token family. JWE tokens remain bearer credentials: anyone who obtains one can use it until it expires or is revoked.
 
 Clients can register through DCR for backward compatibility or use an HTTPS Client ID Metadata Document as defined by `draft-ietf-oauth-client-id-metadata-document-02`. A CIMD client sends the document URL as its `client_id`; the JSON document must repeat that URL exactly and declare a public client using `token_endpoint_auth_method=none`. Metadata responses are limited to 5 KiB, validated before caching, and never fetched while exchanging or validating a token. Cache lifetimes are bounded to 5 minutes–24 hours (`no-store`/`no-cache` remain immediately stale). A security-relevant metadata change creates a fail-closed revision barrier, invalidates outstanding requests, codes, grants and token families, and only then makes the new metadata active.
 
@@ -67,7 +76,7 @@ Password-protected forums and their descendants are never exposed through MCP, e
 
 Users can inspect permissions, DCR/CIMD identity details, and revoke authorized applications in **User CP → Connected applications**. Administrators can configure the endpoint and each tool, select authorizing primary or additional user groups through MyBB's native group selector, constrain CIMD hosts, revoke clients, inspect metadata cache status and grants, and review write audit entries in **ACP → Configuration → MyBB MCP Server**.
 
-The `mybb_mcp_cleanup` MyBB task removes expired protocol state and stale, unreferenced CIMD metadata. Revoked CIMD records remain as tombstones and cannot be silently reactivated. Deactivation disables the task and endpoints; uninstalling removes MCP tables, settings, templates, and the task.
+The `mybb_mcp_cleanup` MyBB task removes expired protocol state and stale, unreferenced CIMD metadata. Revoked CIMD records remain as tombstones and cannot be silently reactivated. Deactivation disables the task and endpoints; uninstalling removes MCP tables, settings, templates, and the task. Neither operation removes or rotates the JWE keyring. If an existing keyring is corrupt, activation and token operations fail closed without replacing it. If it is missing during activation, a new keyring is generated and every active token family is revoked.
 
 ## Development
 

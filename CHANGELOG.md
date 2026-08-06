@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0
+
+- Replaced opaque access and refresh credentials with stateful compact JWE tokens using strict `dir`/`A256GCM`, separate purpose-bound keys, authenticated claims, and database-backed revocation.
+- Added a persistent, atomically generated JWE keyring with a guarded `inc/` fallback and optional `MYBB_MCP_KEY_DIRECTORY` outside the web root; deactivation and uninstall preserve the keyring.
+- Added fail-closed handling for missing or corrupt keys, token size and JOSE header allowlists, claim-to-database binding, tamper tests, and key-change family revocation.
+- Made the 1.x upgrade intentionally breaking for issued credentials: activation revokes existing token families while preserving registered clients and grants.
+- Added `web-token/jwt-library` 3.4 for PHP 8.1-compatible JOSE processing and declared MyBB's existing `ext-mbstring` requirement explicitly.
+
 ## 1.2.0
 
 - Added Client ID Metadata Document (CIMD) discovery for public OAuth clients while retaining Dynamic Client Registration for backward compatibility.

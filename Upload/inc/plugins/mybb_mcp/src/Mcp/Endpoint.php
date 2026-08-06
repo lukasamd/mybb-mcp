@@ -14,6 +14,7 @@ use Mcp\Server\Transport\StreamableHttpTransport;
 use MybbMcp\Auth\OAuthException;
 use MybbMcp\Auth\OAuthMetadata;
 use MybbMcp\Auth\OAuthService;
+use MybbMcp\Auth\JweKeyException;
 use MybbMcp\Auth\UserContext;
 use MybbMcp\Config\Settings;
 use MybbMcp\Database\MybbDatabase;
@@ -34,7 +35,7 @@ final class Endpoint
         require_once MYBB_ROOT.'inc/functions_search.php';
         $database = MybbDatabase::fromGlobals();
         $oauth = OAuthService::fromGlobals();
-        $validator = new OpaqueTokenValidator($oauth);
+        $validator = new AccessTokenValidator($oauth);
         $context = UserContext::guest();
         $owner = 'public';
 
@@ -45,6 +46,9 @@ final class Endpoint
             }
             try {
                 $token = $oauth->validateAccessToken($rawToken);
+            } catch (JweKeyException $exception) {
+                error_log('MyBB MCP token encryption is unavailable: '.$exception->getMessage());
+                $this->jsonError(503, 'server_unavailable', 'Token encryption is unavailable.');
             } catch (OAuthException $exception) {
                 $this->unauthorized($exception->getMessage());
             }

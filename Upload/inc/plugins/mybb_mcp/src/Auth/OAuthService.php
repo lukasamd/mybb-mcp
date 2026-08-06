@@ -12,10 +12,14 @@ use MybbMcp\Support\Random;
 
 final class OAuthService
 {
+    private ?JweTokenCodec $tokenCodec;
+
     public function __construct(
         private readonly MybbDatabase $database,
         private readonly ClientRegistry $clients,
+        ?JweTokenCodec $tokenCodec = null,
     ) {
+        $this->tokenCodec = $tokenCodec;
     }
 
     public static function fromGlobals(): self
@@ -183,13 +187,17 @@ final class OAuthService
     /** @return array<string, mixed> */
     public function validateAccessToken(string $accessToken): array
     {
-        if (!str_starts_with($accessToken, 'mcp_at_')) {
+        try {
+            $claims = $this->tokens()->decode($accessToken, JweKeyRing::ACCESS);
+            $tokenHash = $this->tokens()->tokenHash($claims);
+        } catch (InvalidJweToken $exception) {
             throw new OAuthException('invalid_token', 'The access token is invalid.', 401);
         }
 
-        $token = $this->one('mcp_oauth_access_tokens', 'token_hash', self::hashToken($accessToken));
+        $token = $this->one('mcp_oauth_access_tokens', 'token_hash', $tokenHash);
         $now = Clock::now();
-        if ($token === null || (int) $token['revoked_at'] !== 0 || (int) $token['expires_at'] <= $now) {
+        if ($token === null || !$this->claimsMatchRecord($claims, $token)
+            || (int) $token['revoked_at'] !== 0 || (int) $token['expires_at'] <= $now) {
             throw new OAuthException('invalid_token', 'The access token is invalid or expired.', 401);
         }
 
@@ -217,16 +225,25 @@ final class OAuthService
 
     public function revoke(string $token): void
     {
-        $hash = self::hashToken($token);
         $now = Clock::now();
-        if (str_starts_with($token, 'mcp_rt_')) {
+        try {
+            $claims = $this->tokens()->decode($token, JweKeyRing::REFRESH);
+            $hash = $this->tokens()->tokenHash($claims);
             $refresh = $this->one('mcp_oauth_refresh_tokens', 'token_hash', $hash);
             if ($refresh !== null) {
                 $this->revokeFamily((string) $refresh['family_id'], 'revoked');
             }
             return;
+        } catch (InvalidJweToken) {
+            // The token may be an access token. RFC 7009 requires a neutral response for invalid tokens.
         }
 
+        try {
+            $claims = $this->tokens()->decode($token, JweKeyRing::ACCESS);
+            $hash = $this->tokens()->tokenHash($claims);
+        } catch (InvalidJweToken) {
+            return;
+        }
         $this->database->update('oauth_access_tokens', ['revoked_at' => $now], "token_hash='".$this->database->escape($hash)."' AND revoked_at=0");
     }
 
@@ -328,8 +345,14 @@ final class OAuthService
     private function exchangeRefreshToken(array $parameters): array
     {
         $rawToken = self::stringParameter($parameters, 'refresh_token');
-        $record = $this->one('mcp_oauth_refresh_tokens', 'token_hash', self::hashToken($rawToken));
-        if ($record === null || !str_starts_with($rawToken, 'mcp_rt_')) {
+        try {
+            $claims = $this->tokens()->decode($rawToken, JweKeyRing::REFRESH);
+            $tokenHash = $this->tokens()->tokenHash($claims);
+        } catch (InvalidJweToken $exception) {
+            throw new OAuthException('invalid_grant', 'The refresh token is invalid.');
+        }
+        $record = $this->one('mcp_oauth_refresh_tokens', 'token_hash', $tokenHash);
+        if ($record === null || !$this->claimsMatchRecord($claims, $record)) {
             throw new OAuthException('invalid_grant', 'The refresh token is invalid.');
         }
 
@@ -380,48 +403,63 @@ final class OAuthService
     private function issueTokenSet(array $source, string $familyId, string $parentHash = ''): array
     {
         $now = Clock::now();
-        $accessToken = 'mcp_at_'.Random::token(32);
         $scopes = Scopes::normalize((string) $source['scopes']);
+        $scopeString = self::scopeString($scopes);
+        $accessExpires = $now + Settings::accessTokenTtl();
+        $access = $this->tokens()->issue(JweKeyRing::ACCESS, $this->tokenClaims(
+            $source,
+            $familyId,
+            $scopeString,
+            $now,
+            $accessExpires,
+        ));
         $this->database->insert('oauth_access_tokens', [
-            'token_hash' => self::hashToken($accessToken),
+            'token_hash' => $access['token_hash'],
             'family_id' => $familyId,
             'grant_id' => (string) $source['grant_id'],
             'client_id' => (string) $source['client_id'],
             'client_revision' => (string) $source['client_revision'],
             'uid' => (int) $source['uid'],
-            'scopes' => self::scopeString($scopes),
+            'scopes' => $scopeString,
             'resource_uri' => (string) $source['resource_uri'],
             'issued_at' => $now,
-            'expires_at' => $now + Settings::accessTokenTtl(),
+            'expires_at' => $accessExpires,
             'revoked_at' => 0,
             'last_used_at' => 0,
         ]);
 
         $response = [
-            'access_token' => $accessToken,
+            'access_token' => $access['token'],
             'token_type' => 'Bearer',
             'expires_in' => Settings::accessTokenTtl(),
-            'scope' => self::scopeString($scopes),
+            'scope' => $scopeString,
         ];
 
         if (in_array(Scopes::OFFLINE_ACCESS, $scopes, true)) {
-            $refreshToken = 'mcp_rt_'.Random::token(32);
+            $refreshExpires = $now + Settings::refreshTokenTtl();
+            $refresh = $this->tokens()->issue(JweKeyRing::REFRESH, $this->tokenClaims(
+                $source,
+                $familyId,
+                $scopeString,
+                $now,
+                $refreshExpires,
+            ));
             $this->database->insert('oauth_refresh_tokens', [
-                'token_hash' => self::hashToken($refreshToken),
+                'token_hash' => $refresh['token_hash'],
                 'family_id' => $familyId,
                 'grant_id' => (string) $source['grant_id'],
                 'client_id' => (string) $source['client_id'],
                 'client_revision' => (string) $source['client_revision'],
                 'uid' => (int) $source['uid'],
-                'scopes' => self::scopeString($scopes),
+                'scopes' => $scopeString,
                 'resource_uri' => (string) $source['resource_uri'],
                 'parent_hash' => $parentHash,
                 'issued_at' => $now,
-                'expires_at' => $now + Settings::refreshTokenTtl(),
+                'expires_at' => $refreshExpires,
                 'used_at' => 0,
                 'revoked_at' => 0,
             ]);
-            $response['refresh_token'] = $refreshToken;
+            $response['refresh_token'] = $refresh['token'];
         }
 
         return $response;
@@ -515,6 +553,54 @@ final class OAuthService
     private static function hashToken(string $token): string
     {
         return hash('sha256', $token);
+    }
+
+    private function tokens(): JweTokenCodec
+    {
+        return $this->tokenCodec ??= JweTokenCodec::fromGlobals();
+    }
+
+    /** @param array<string, mixed> $source
+     *  @return array<string, string|int>
+     */
+    private function tokenClaims(array $source, string $familyId, string $scopes, int $issuedAt, int $expiresAt): array
+    {
+        return [
+            'iss' => OAuthMetadata::issuer(),
+            'aud' => (string) $source['resource_uri'],
+            'sub' => (string) (int) $source['uid'],
+            'client_id' => (string) $source['client_id'],
+            'client_revision' => (string) $source['client_revision'],
+            'grant_id' => (string) $source['grant_id'],
+            'family_id' => $familyId,
+            'scope' => $scopes,
+            'iat' => $issuedAt,
+            'exp' => $expiresAt,
+        ];
+    }
+
+    /** @param array<string, mixed> $claims
+     *  @param array<string, mixed> $record
+     */
+    private function claimsMatchRecord(array $claims, array $record): bool
+    {
+        $expectedKeys = ['aud', 'client_id', 'client_revision', 'exp', 'family_id', 'grant_id', 'iat', 'iss', 'jti', 'scope', 'sub', 'v'];
+        $actualKeys = array_keys($claims);
+        sort($actualKeys);
+        if ($actualKeys !== $expectedKeys || !is_int($claims['iat'] ?? null) || !is_int($claims['exp'] ?? null)) {
+            return false;
+        }
+
+        return is_string($claims['iss'] ?? null) && hash_equals(OAuthMetadata::issuer(), $claims['iss'])
+            && is_string($claims['aud'] ?? null) && hash_equals((string) $record['resource_uri'], $claims['aud'])
+            && is_string($claims['sub'] ?? null) && hash_equals((string) (int) $record['uid'], $claims['sub'])
+            && is_string($claims['client_id'] ?? null) && hash_equals((string) $record['client_id'], $claims['client_id'])
+            && is_string($claims['client_revision'] ?? null) && hash_equals((string) $record['client_revision'], $claims['client_revision'])
+            && is_string($claims['grant_id'] ?? null) && hash_equals((string) $record['grant_id'], $claims['grant_id'])
+            && is_string($claims['family_id'] ?? null) && hash_equals((string) $record['family_id'], $claims['family_id'])
+            && is_string($claims['scope'] ?? null) && hash_equals((string) $record['scopes'], $claims['scope'])
+            && $claims['iat'] === (int) $record['issued_at']
+            && $claims['exp'] === (int) $record['expires_at'];
     }
 
     /** @param array<string, mixed> $parameters */

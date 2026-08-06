@@ -15,11 +15,13 @@
     "ext-curl": "*",
     "ext-fileinfo": "*",
     "ext-json": "*",
+    "ext-mbstring": "*",
     "ext-openssl": "*",
     "laminas/laminas-httphandlerrunner": "^2.12",
     "mcp/sdk": "0.7.0",
     "nyholm/psr7": "^1.8",
-    "nyholm/psr7-server": "^1.1"
+    "nyholm/psr7-server": "^1.1",
+    "web-token/jwt-library": "^3.4.10"
   },
   "require-dev": {
     "phpstan/phpstan": "^2.1",
