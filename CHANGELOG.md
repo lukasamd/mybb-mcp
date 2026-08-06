@@ -6,7 +6,8 @@
 - Added a persistent, atomically generated JWE keyring with a guarded `inc/` fallback and optional `MYBB_MCP_KEY_DIRECTORY` outside the web root; deactivation and uninstall preserve the keyring.
 - Added fail-closed handling for missing or corrupt keys, token size and JOSE header allowlists, claim-to-database binding, tamper tests, and key-change family revocation.
 - Made the 1.x upgrade intentionally breaking for issued credentials: activation revokes existing token families while preserving registered clients and grants.
-- Added `web-token/jwt-library` 3.4 for PHP 8.1-compatible JOSE processing and declared MyBB's existing `ext-mbstring` requirement explicitly.
+- Added a strict PHP 8.1-compatible compact JWE codec backed by `ext-openssl`, avoiding a large general-purpose JOSE dependency, and declared MyBB's existing `ext-mbstring` requirement explicitly.
+- Reduced the production archive size by excluding dependency documentation and development-tool configuration while preserving licenses and runtime metadata, and by using maximum ZIP compression.
 
 ## 1.2.0
 

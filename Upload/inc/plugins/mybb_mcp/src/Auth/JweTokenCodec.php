@@ -4,21 +4,14 @@ declare(strict_types=1);
 
 namespace MybbMcp\Auth;
 
-use Jose\Component\Core\AlgorithmManager;
-use Jose\Component\Core\JWK;
-use Jose\Component\Encryption\Algorithm\ContentEncryption\A256GCM;
-use Jose\Component\Encryption\Algorithm\KeyEncryption\Dir;
-use Jose\Component\Encryption\JWEBuilder;
-use Jose\Component\Encryption\JWEDecrypter;
-use Jose\Component\Encryption\Serializer\CompactSerializer;
 use MybbMcp\Support\Base64Url;
 
 final class JweTokenCodec
 {
     public const MAX_TOKEN_BYTES = 4096;
+    private const IV_BYTES = 12;
+    private const TAG_BYTES = 16;
     private readonly \Closure $randomBytes;
-    private readonly AlgorithmManager $algorithms;
-    private readonly CompactSerializer $serializer;
 
     /** @param \Closure(int): string|null $randomBytes */
     public function __construct(
@@ -32,8 +25,6 @@ final class JweTokenCodec
 
             return random_bytes($bytes);
         };
-        $this->algorithms = new AlgorithmManager([new Dir(), new A256GCM()]);
-        $this->serializer = new CompactSerializer();
     }
 
     public static function fromGlobals(): self
@@ -63,21 +54,30 @@ final class JweTokenCodec
 
         try {
             $plaintext = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $protected = Base64Url::encode(json_encode($header, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
         } catch (\JsonException $exception) {
             throw new \RuntimeException('The JWE token cannot be serialized.', 0, $exception);
         }
 
-        try {
-            $jwe = (new JWEBuilder($this->algorithms))
-                ->create()
-                ->withPayload($plaintext)
-                ->withSharedProtectedHeader($header)
-                ->addRecipient($this->jwk($this->keyRing->activeKey($purpose), $kid))
-                ->build();
-            $token = $this->serializer->serialize($jwe, 0);
-        } catch (\Throwable $exception) {
-            throw new \RuntimeException('JWE encryption failed.', 0, $exception);
+        $iv = ($this->randomBytes)(self::IV_BYTES);
+        if (strlen($iv) !== self::IV_BYTES) {
+            throw new \RuntimeException('The JWE random source returned an invalid initialization vector.');
         }
+        $tag = '';
+        $ciphertext = openssl_encrypt(
+            $plaintext,
+            'aes-256-gcm',
+            $this->keyRing->activeKey($purpose),
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $protected,
+            self::TAG_BYTES,
+        );
+        if (!is_string($ciphertext) || strlen($tag) !== self::TAG_BYTES) {
+            throw new \RuntimeException('JWE encryption failed.');
+        }
+        $token = $protected.'..'.Base64Url::encode($iv).'.'.Base64Url::encode($ciphertext).'.'.Base64Url::encode($tag);
         if (strlen($token) > self::MAX_TOKEN_BYTES) {
             throw new \RuntimeException('The generated JWE token is too large.');
         }
@@ -122,17 +122,17 @@ final class JweTokenCodec
             throw new InvalidJweToken('The JWE key identifier is unknown.');
         }
 
-        try {
-            $jwe = $this->serializer->unserialize($token);
-            $decrypter = new JWEDecrypter($this->algorithms, null);
-            if (!$decrypter->decryptUsingKey($jwe, $this->jwk($key, $kid), 0) || !is_string($jwe->getPayload())) {
-                throw new InvalidJweToken('The JWE authentication tag is invalid.');
-            }
-            $plaintext = $jwe->getPayload();
-        } catch (InvalidJweToken $exception) {
-            throw $exception;
-        } catch (\Throwable $exception) {
-            throw new InvalidJweToken('The JWE token cannot be decrypted.', 0, $exception);
+        $plaintext = openssl_decrypt(
+            $ciphertext,
+            'aes-256-gcm',
+            $key,
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $protected,
+        );
+        if (!is_string($plaintext)) {
+            throw new InvalidJweToken('The JWE authentication tag is invalid.');
         }
         try {
             $claims = json_decode($plaintext, true, 8, JSON_THROW_ON_ERROR);
@@ -170,14 +170,4 @@ final class JweTokenCodec
         return $purpose === JweKeyRing::ACCESS ? 'mybb-mcp-at+jwe' : 'mybb-mcp-rt+jwe';
     }
 
-    private function jwk(string $key, string $kid): JWK
-    {
-        return new JWK([
-            'kty' => 'oct',
-            'k' => Base64Url::encode($key),
-            'kid' => $kid,
-            'use' => 'enc',
-            'alg' => 'A256GCM',
-        ]);
-    }
 }

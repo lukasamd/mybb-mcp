@@ -79,6 +79,21 @@ final class JweTokenCodecTest extends TestCase
         self::assertSame('known-vector', $claims['message']);
     }
 
+    public function testEncryptsKnownA256GcmCompactFixture(): void
+    {
+        $codec = new JweTokenCodec(
+            self::keyRing(),
+            static fn (int $bytes): string => $bytes === 32 ? str_repeat("\0", 32) : str_repeat("\x02", $bytes),
+        );
+
+        $issued = $codec->issue(JweKeyRing::ACCESS, ['message' => 'known-vector']);
+
+        self::assertSame(
+            'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwia2lkIjoia2tra2tra2tra2tra2tra2tra2trayIsInR5cCI6Im15YmItbWNwLWF0K2p3ZSJ9..AgICAgICAgICAgIC.fPS_a3Bm7d-5uNXqZoWD8-P0kK6q8MwwnMahujm6NT42Pl92LC7irgZvE6jeZh066zSfluYbnGeKYZ-QDlE--RWD9MCc6HYGHiAhlZZ5C1VkBXlc.LUIFozs3Hs5_AooDSnz_lA',
+            $issued['token'],
+        );
+    }
+
     public function testUnexpectedProtectedHeaderIsRejectedBeforeDecryption(): void
     {
         $issued = $this->codec->issue(JweKeyRing::ACCESS, self::claims());
