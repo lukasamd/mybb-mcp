@@ -18,7 +18,7 @@
     "ext-mbstring": "*",
     "ext-openssl": "*",
     "laminas/laminas-httphandlerrunner": "^2.12",
-    "mcp/sdk": "0.7.0",
+    "mcp/sdk": "0.7.1",
     "nyholm/psr7": "^1.8",
     "nyholm/psr7-server": "^1.1"
   },
@@ -49,7 +49,9 @@
   "scripts": {
     "test": "phpunit",
     "analyse": "phpstan analyse --memory-limit=1G",
+    "lint": "find Upload tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l",
     "check": [
+      "@lint",
       "@test",
       "@analyse"
     ]

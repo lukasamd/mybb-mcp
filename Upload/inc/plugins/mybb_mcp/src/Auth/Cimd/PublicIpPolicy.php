@@ -30,9 +30,9 @@ final class PublicIpPolicy
 
     /** @var list<array{string, int}> */
     private const BLOCKED_IPV6 = [
-        ['::', 128],
-        ['::1', 128],
+        ['::', 96],
         ['::ffff:0:0', 96],
+        ['::ffff:0:0:0', 96],
         ['64:ff9b::', 96],
         ['64:ff9b:1::', 48],
         ['100::', 64],

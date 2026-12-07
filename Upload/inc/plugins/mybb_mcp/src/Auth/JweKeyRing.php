@@ -52,6 +52,48 @@ final class JweKeyRing
         return $this->keys[$kid][$purpose];
     }
 
+    /** @return array<string, array{created_at: int, active: bool}> */
+    public function keysMetadata(): array
+    {
+        $result = [];
+        foreach ($this->keys as $kid => $key) {
+            $result[$kid] = [
+                'created_at' => $key['created_at'],
+                'active' => $kid === $this->activeKid,
+            ];
+        }
+
+        return $result;
+    }
+
+    public function withRotatedKey(string $kid, string $access, string $refresh, int $createdAt): self
+    {
+        $keys = $this->keys;
+        $keys[$kid] = [
+            'created_at' => $createdAt,
+            'access' => $access,
+            'refresh' => $refresh,
+        ];
+
+        return new self($kid, $keys);
+    }
+
+    /** @return array{ring: self, pruned: int} */
+    public function withoutRetiredKeys(int $olderThanTimestamp): array
+    {
+        $kept = [];
+        $pruned = 0;
+        foreach ($this->keys as $kid => $key) {
+            if ($kid === $this->activeKid || $key['created_at'] >= $olderThanTimestamp) {
+                $kept[$kid] = $key;
+            } else {
+                ++$pruned;
+            }
+        }
+
+        return ['ring' => new self($this->activeKid, $kept), 'pruned' => $pruned];
+    }
+
     /** @return array{version: int, active_kid: string, keys: array<string, array{created_at: int, access: string, refresh: string}>} */
     public function serialize(): array
     {

@@ -38,5 +38,6 @@ jobs:
           extensions: curl
       - run: composer install --prefer-dist --no-interaction
       - run: composer validate --strict
+      - run: composer lint
       - run: composer analyse
       - run: composer audit --locked --no-interaction

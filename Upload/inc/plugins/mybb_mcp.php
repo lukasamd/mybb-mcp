@@ -32,8 +32,8 @@ function mybb_mcp_info(): array
         'website' => 'https://tkacz.pro',
         'author' => 'Lukasz Tkacz',
         'authorsite' => 'https://tkacz.pro',
-        'version' => '2.0.0',
-        'compatibility' => '1840',
+        'version' => '2.1.0',
+        'compatibility' => '18*',
         'codename' => 'mybb_mcp',
     ];
 }
@@ -78,20 +78,20 @@ function mybb_mcp_activate(): void
 function mybb_mcp_require_runtime(): void
 {
     if (!extension_loaded('mbstring')) {
-        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP mbstring extension.');
+        throw new RuntimeException('MyBB MCP 2.1.0 requires the PHP mbstring extension.');
     }
     if (!extension_loaded('openssl') || !in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
-        throw new RuntimeException('MyBB MCP 2.0.0 requires OpenSSL with AES-256-GCM support.');
+        throw new RuntimeException('MyBB MCP 2.1.0 requires OpenSSL with AES-256-GCM support.');
     }
     if (!extension_loaded('curl') || !function_exists('curl_init')) {
-        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP cURL extension.');
+        throw new RuntimeException('MyBB MCP 2.1.0 requires the PHP cURL extension.');
     }
     $curlVersion = curl_version();
     if (!is_array($curlVersion) || (int) ($curlVersion['version_number'] ?? 0) < 0x073d00) {
-        throw new RuntimeException('MyBB MCP 2.0.0 requires libcurl 7.61.0 or newer.');
+        throw new RuntimeException('MyBB MCP 2.1.0 requires libcurl 7.61.0 or newer.');
     }
     if (!function_exists('dns_get_record')) {
-        throw new RuntimeException('MyBB MCP 2.0.0 requires the PHP dns_get_record function for CIMD SSRF protection.');
+        throw new RuntimeException('MyBB MCP 2.1.0 requires the PHP dns_get_record function for CIMD SSRF protection.');
     }
 }
 
@@ -168,6 +168,7 @@ function mybb_mcp_setting_definitions(): array
     $settings = [
         ['name' => 'mybb_mcp_enabled', 'title' => 'Enable MCP server', 'description' => 'Enable all MCP and OAuth endpoints.', 'optionscode' => 'yesno', 'value' => '0'],
         ['name' => 'mybb_mcp_public_enabled', 'title' => 'Enable public endpoint', 'description' => 'Allow guest-readable forum data through mcp-public.php.', 'optionscode' => 'yesno', 'value' => '0'],
+        ['name' => 'mybb_mcp_public_body_search', 'title' => 'Allow public post-body search', 'description' => 'Allow unauthenticated search_threads calls on mcp-public.php to search inside post bodies (titles_and_posts). Disabled by default to reduce database load.', 'optionscode' => 'yesno', 'value' => '0'],
         ['name' => 'mybb_mcp_cimd_enabled', 'title' => 'Enable CIMD', 'description' => 'Resolve OAuth clients from Client ID Metadata Documents hosted on public HTTPS origins.', 'optionscode' => 'yesno', 'value' => '1'],
         ['name' => 'mybb_mcp_cimd_allowed_hosts', 'title' => 'Allowed CIMD hosts', 'description' => 'Optional comma-separated exact hostnames allowed for Client ID Metadata Documents. Leave empty to allow every public HTTPS host.', 'optionscode' => 'text', 'value' => ''],
         ['name' => 'mybb_mcp_cimd_fetch_limit', 'title' => 'CIMD fetch limit', 'description' => 'Maximum Client ID Metadata Document fetch attempts per minute for an IP address.', 'optionscode' => 'numeric', 'value' => '10'],
@@ -176,16 +177,19 @@ function mybb_mcp_setting_definitions(): array
         ['name' => 'mybb_mcp_access_token_ttl', 'title' => 'Access token lifetime', 'description' => 'Access token lifetime in seconds.', 'optionscode' => 'numeric', 'value' => '3600'],
         ['name' => 'mybb_mcp_refresh_token_ttl', 'title' => 'Refresh token lifetime', 'description' => 'Refresh token lifetime in seconds.', 'optionscode' => 'numeric', 'value' => '2592000'],
         ['name' => 'mybb_mcp_request_limit', 'title' => 'Request limit', 'description' => 'Maximum requests per minute for an IP and user.', 'optionscode' => 'numeric', 'value' => '120'],
+        ['name' => 'mybb_mcp_search_limit', 'title' => 'Search limit', 'description' => 'Maximum search tool calls per minute for an IP and user.', 'optionscode' => 'numeric', 'value' => '20'],
         ['name' => 'mybb_mcp_write_limit', 'title' => 'Write limit', 'description' => 'Maximum write tool calls per minute for a user.', 'optionscode' => 'numeric', 'value' => '20'],
+        ['name' => 'mybb_mcp_audit_retention_days', 'title' => 'Audit log retention (days)', 'description' => 'Number of days to retain MCP audit entries before the cleanup task prunes them. Set to 0 to keep indefinitely.', 'optionscode' => 'numeric', 'value' => '90'],
     ];
 
     foreach (\MybbMcp\Config\Settings::TOOL_NAMES as $toolName) {
+        $defaultDisabled = in_array($toolName, \MybbMcp\Config\Settings::DEFAULT_DISABLED_TOOLS, true);
         $settings[] = [
             'name' => 'mybb_mcp_tool_'.$toolName,
             'title' => 'Enable tool: '.$toolName,
             'description' => 'Expose the '.$toolName.' MCP tool when its endpoint and scope allow it.',
             'optionscode' => 'yesno',
-            'value' => '1',
+            'value' => $defaultDisabled ? '0' : '1',
         ];
     }
 

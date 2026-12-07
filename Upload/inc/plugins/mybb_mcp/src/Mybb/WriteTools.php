@@ -11,6 +11,7 @@ use MybbMcp\Database\MybbDatabase;
 use MybbMcp\Runtime\AuditLogger;
 use MybbMcp\Runtime\IdempotencyStore;
 use MybbMcp\Runtime\RateLimiter;
+use MybbMcp\Support\Clock;
 
 final class WriteTools
 {
@@ -30,8 +31,14 @@ final class WriteTools
     }
 
     /** @return array<string, mixed> */
-    public function createThread(int $forum_id, string $subject, string $message_mycode, string $idempotency_key): array
-    {
+    public function createThread(
+        int $forum_id,
+        string $subject,
+        string $message_mycode,
+        string $idempotency_key,
+        ?int $prefix_id = null,
+        string $subscription = 'none',
+    ): array {
         global $mybb, $session;
 
         $forum = $this->access->forum($forum_id, false);
@@ -40,15 +47,39 @@ final class WriteTools
         if ((string) $forum['type'] !== 'f' || empty($forum['open']) || (string) $forum['linkto'] !== '' || empty($permissions['canpostthreads'])) {
             throw new ToolCallException('This account cannot create a thread in that forum.');
         }
-        $this->consumeWriteLimit();
 
-        return $this->perform('create_thread', $idempotency_key, function () use ($forum_id, $subject, $message_mycode, $mybb, $session): array {
+        $prefix = 0;
+        if ($prefix_id !== null) {
+            $allowedPrefixIds = array_column($this->access->availablePrefixes($forum_id), 'id');
+            if (!in_array($prefix_id, $allowedPrefixIds, true)) {
+                throw new ToolCallException('The requested thread prefix is not available in this forum.');
+            }
+            $prefix = $prefix_id;
+        }
+        $subscriptionMethod = match ($subscription) {
+            'none' => '',
+            'no_notification' => 'none',
+            'email' => 'email',
+            'pm' => 'pm',
+            default => throw new ToolCallException('subscription must be one of none, no_notification, email, or pm.'),
+        };
+
+        $fingerprint = IdempotencyStore::fingerprint([
+            'forum_id' => $forum_id,
+            'subject' => $subject,
+            'message_mycode' => $message_mycode,
+            'prefix_id' => $prefix,
+            'subscription' => $subscription,
+        ]);
+
+        return $this->perform('create_thread', $idempotency_key, $fingerprint, function () use ($forum_id, $subject, $message_mycode, $prefix, $subscriptionMethod, $mybb, $session): array {
+            $this->consumeWriteLimit();
             require_once MYBB_ROOT.'inc/datahandlers/post.php';
             $handler = new \PostDataHandler('insert');
             $handler->action = 'thread';
             $handler->set_data([
                 'fid' => $forum_id,
-                'prefix' => 0,
+                'prefix' => $prefix,
                 'subject' => $subject,
                 'icon' => 0,
                 'uid' => (int) $mybb->user['uid'],
@@ -57,7 +88,7 @@ final class WriteTools
                 'ipaddress' => $session->packedip,
                 'posthash' => '',
                 'savedraft' => 0,
-                'options' => ['signature' => 0, 'subscriptionmethod' => 0, 'disablesmilies' => 0],
+                'options' => ['signature' => 0, 'subscriptionmethod' => $subscriptionMethod, 'disablesmilies' => 0],
             ]);
             if (!$handler->validate_thread()) {
                 throw new ToolCallException(implode(' ', $handler->get_friendly_errors()));
@@ -104,9 +135,19 @@ final class WriteTools
         if ($notification !== false && $notification !== null) {
             $subscription = match ((int) $notification) { 1 => 'email', 2 => 'pm', default => 'none' };
         }
-        $this->consumeWriteLimit();
 
-        return $this->perform('create_post', $idempotency_key, function () use ($thread, $message_mycode, $reply_to_post_id, $subscription, $mybb, $session): array {
+        $baseSubject = (string) $thread['subject'];
+        $replySubject = str_starts_with(strtoupper($baseSubject), 'RE: ') ? $baseSubject : 'RE: '.$baseSubject;
+        $replySubject = my_substr($replySubject, 0, 85);
+
+        $fingerprint = IdempotencyStore::fingerprint([
+            'thread_id' => $thread_id,
+            'message_mycode' => $message_mycode,
+            'reply_to_post_id' => $reply_to_post_id,
+        ]);
+
+        return $this->perform('create_post', $idempotency_key, $fingerprint, function () use ($thread, $replySubject, $message_mycode, $reply_to_post_id, $subscription, $mybb, $session): array {
+            $this->consumeWriteLimit();
             require_once MYBB_ROOT.'inc/datahandlers/post.php';
             $handler = new \PostDataHandler('insert');
             $handler->action = 'post';
@@ -114,7 +155,7 @@ final class WriteTools
                 'tid' => (int) $thread['tid'],
                 'replyto' => $reply_to_post_id ?? 0,
                 'fid' => (int) $thread['fid'],
-                'subject' => 'RE: '.(string) $thread['subject'],
+                'subject' => $replySubject,
                 'icon' => 0,
                 'uid' => (int) $mybb->user['uid'],
                 'username' => (string) $mybb->user['username'],
@@ -138,6 +179,124 @@ final class WriteTools
         });
     }
 
+    /** @return array<string, mixed> */
+    public function editPost(
+        int $post_id,
+        string $message_mycode,
+        string $idempotency_key,
+        ?string $subject = null,
+        ?string $edit_reason = null,
+    ): array {
+        global $mybb;
+
+        $this->postingPreflight();
+        $post = $this->access->post($post_id);
+        $thread = $this->access->thread((int) $post['tid']);
+        $fid = (int) $post['fid'];
+        $forum = $this->access->forum($fid, false);
+        $permissions = forum_permissions($fid);
+        $isMod = is_moderator($fid, 'caneditposts');
+
+        if (!$isMod) {
+            if ((int) $post['uid'] !== $this->context->userId || empty($permissions['caneditposts'])) {
+                throw new ToolCallException('This account cannot edit that post.');
+            }
+            if (empty($forum['open']) || (int) $thread['closed'] === 1) {
+                throw new ToolCallException('Cannot edit posts in a closed forum or thread.');
+            }
+            $editTimeLimit = (int) ($mybb->settings['edittimelimit'] ?? 0);
+            if ($editTimeLimit > 0 && (int) $post['dateline'] < (Clock::now() - ($editTimeLimit * 60))) {
+                throw new ToolCallException('The edit time limit for this post has expired.');
+            }
+        }
+
+        $targetSubject = $subject !== null ? trim($subject) : (string) $post['subject'];
+        $targetReason = $edit_reason !== null ? trim($edit_reason) : '';
+        $fingerprint = IdempotencyStore::fingerprint([
+            'post_id' => $post_id,
+            'message_mycode' => $message_mycode,
+            'subject' => $targetSubject,
+            'edit_reason' => $targetReason,
+        ]);
+
+        return $this->perform('edit_post', $idempotency_key, $fingerprint, function () use ($post, $thread, $targetSubject, $message_mycode, $targetReason, $mybb): array {
+            $this->consumeWriteLimit();
+            require_once MYBB_ROOT.'inc/datahandlers/post.php';
+            $handler = new \PostDataHandler('update');
+            $handler->action = 'post';
+            $handler->set_data([
+                'pid' => (int) $post['pid'],
+                'tid' => (int) $thread['tid'],
+                'fid' => (int) $post['fid'],
+                'subject' => $targetSubject,
+                'message' => $message_mycode,
+                'edit_uid' => (int) $mybb->user['uid'],
+                'editreason' => $targetReason,
+                'options' => [
+                    'signature' => (int) ($post['includesig'] ?? 0),
+                    'disablesmilies' => (int) ($post['smilieoff'] ?? 0),
+                ],
+            ]);
+            if (!$handler->validate_post()) {
+                throw new ToolCallException(implode(' ', $handler->get_friendly_errors()));
+            }
+            $result = $handler->update_post();
+
+            return [
+                'post_id' => (int) $post['pid'],
+                'thread_id' => (int) $thread['tid'],
+                'visible' => (int) ($result['visible'] ?? $post['visible'] ?? 1) === 1,
+                'url' => Formats::url(get_post_link((int) $post['pid'], (int) $thread['tid'])),
+            ];
+        });
+    }
+
+    /** @return array<string, mixed> */
+    public function subscribeThread(int $thread_id, string $idempotency_key, string $notification = 'none'): array
+    {
+        $thread = $this->access->thread($thread_id);
+        $notificationValue = match ($notification) {
+            'none' => 0,
+            'email' => 1,
+            'private_message' => 2,
+            default => throw new ToolCallException('notification must be one of none, email, or private_message.'),
+        };
+        $fingerprint = IdempotencyStore::fingerprint([
+            'thread_id' => $thread_id,
+            'notification' => $notification,
+        ]);
+
+        return $this->perform('subscribe_thread', $idempotency_key, $fingerprint, function () use ($thread, $notification, $notificationValue): array {
+            $this->consumeWriteLimit();
+            require_once MYBB_ROOT.'inc/functions_user.php';
+            add_subscribed_thread((int) $thread['tid'], $notificationValue, $this->context->userId);
+
+            return [
+                'thread_id' => (int) $thread['tid'],
+                'subscribed' => true,
+                'notification' => $notification,
+                'url' => Formats::url(get_thread_link((int) $thread['tid'])),
+            ];
+        });
+    }
+
+    /** @return array<string, mixed> */
+    public function unsubscribeThread(int $thread_id, string $idempotency_key): array
+    {
+        $fingerprint = IdempotencyStore::fingerprint(['thread_id' => $thread_id]);
+
+        return $this->perform('unsubscribe_thread', $idempotency_key, $fingerprint, function () use ($thread_id): array {
+            $this->consumeWriteLimit();
+            require_once MYBB_ROOT.'inc/functions_user.php';
+            remove_subscribed_thread($thread_id, $this->context->userId);
+
+            return [
+                'thread_id' => $thread_id,
+                'subscribed' => false,
+            ];
+        });
+    }
+
     /** @param list<string> $to_usernames
      *  @param list<string> $bcc_usernames
      *  @return array<string, mixed>
@@ -156,9 +315,16 @@ final class WriteTools
         if ($to === []) {
             throw new ToolCallException('At least one recipient is required.');
         }
-        $this->consumeWriteLimit();
 
-        return $this->perform('send_private_message', $idempotency_key, function () use ($to, $bcc, $subject, $message_mycode, $mybb, $session): array {
+        $fingerprint = IdempotencyStore::fingerprint([
+            'to' => $to,
+            'bcc' => $bcc,
+            'subject' => $subject,
+            'message_mycode' => $message_mycode,
+        ]);
+
+        return $this->perform('send_private_message', $idempotency_key, $fingerprint, function () use ($to, $bcc, $subject, $message_mycode, $mybb, $session): array {
+            $this->consumeWriteLimit();
             require_once MYBB_ROOT.'inc/datahandlers/pm.php';
             $handler = new \PMDataHandler();
             $data = [
@@ -204,12 +370,15 @@ final class WriteTools
     /** @param callable(): array<string, mixed> $operation
      *  @return array<string, mixed>
      */
-    private function perform(string $tool, string $key, callable $operation): array
+    private function perform(string $tool, string $key, string $fingerprint, callable $operation): array
     {
         try {
-            $result = $this->idempotency->execute($this->context->userId, $tool, $key, $operation);
-            $this->audit->log($this->context, $tool, 'success', array_intersect_key($result, array_flip(['thread_id', 'post_id'])));
-            return $result;
+            $outcome = $this->idempotency->executeWithStatus($this->context->userId, $tool, $key, $operation, $fingerprint);
+            if (!$outcome['replayed']) {
+                $this->audit->log($this->context, $tool, 'success', array_intersect_key($outcome['result'], array_flip(['thread_id', 'post_id'])));
+            }
+
+            return $outcome['result'];
         } catch (\Throwable $exception) {
             $this->audit->log($this->context, $tool, 'error', ['error' => mb_substr($exception->getMessage(), 0, 200)]);
             throw $exception;

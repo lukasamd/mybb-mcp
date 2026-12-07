@@ -65,6 +65,8 @@ final class SchemaInstaller
                 'metadata_json' => 'text NOT NULL',
                 'metadata_hash' => 'char(64) NOT NULL',
                 'pending_metadata_hash' => "char(64) NOT NULL DEFAULT ''",
+                'etag' => "varchar(255) NOT NULL DEFAULT ''",
+                'last_modified' => "varchar(128) NOT NULL DEFAULT ''",
                 'fetched_at' => 'bigint NOT NULL DEFAULT 0',
                 'expires_at' => 'bigint NOT NULL DEFAULT 0',
                 'last_used_at' => 'bigint NOT NULL DEFAULT 0',
@@ -159,6 +161,7 @@ final class SchemaInstaller
                 'key_hash' => 'char(64) PRIMARY KEY',
                 'uid' => 'bigint NOT NULL',
                 'tool_name' => 'varchar(64) NOT NULL',
+                'request_hash' => "char(64) NOT NULL DEFAULT ''",
                 'result_json' => 'text NOT NULL',
                 'created_at' => 'bigint NOT NULL DEFAULT 0',
                 'expires_at' => 'bigint NOT NULL DEFAULT 0',
@@ -184,8 +187,6 @@ final class SchemaInstaller
     /** @param array<string, string> $columns */
     private function create(string $name, array $columns): void
     {
-        global $db;
-
         if ($name === 'audit') {
             if ($this->database->type() === 'pgsql') {
                 $columns['audit_id'] = 'bigserial PRIMARY KEY';
@@ -203,7 +204,7 @@ final class SchemaInstaller
         )).')';
 
         if (!in_array($this->database->type(), ['pgsql', 'sqlite'], true)) {
-            $sql .= ' ENGINE=InnoDB '.$db->build_create_table_collation();
+            $sql .= ' ENGINE=InnoDB '.$this->database->buildCreateTableCollation();
         }
 
         $this->database->query($sql);
@@ -231,8 +232,11 @@ final class SchemaInstaller
         ];
 
         foreach ($indexes as [$table, $index, $columns]) {
-            if (!$this->database->indexExists($table, $index)) {
-                $this->database->query('CREATE INDEX '.$index.' ON '.$this->database->table($table).' ('.$columns.')');
+            $prefixed = in_array($this->database->type(), ['pgsql', 'sqlite'], true)
+                ? TABLE_PREFIX.$index
+                : $index;
+            if (!$this->database->indexExists($table, $prefixed) && !$this->database->indexExists($table, $index)) {
+                $this->database->query('CREATE INDEX '.$prefixed.' ON '.$this->database->table($table).' ('.$columns.')');
             }
         }
     }
@@ -241,6 +245,15 @@ final class SchemaInstaller
     {
         if (!$this->database->columnExists('oauth_cimd_clients', 'pending_metadata_hash')) {
             $this->database->addColumn('oauth_cimd_clients', 'pending_metadata_hash', "char(64) NOT NULL DEFAULT ''");
+        }
+        if (!$this->database->columnExists('oauth_cimd_clients', 'etag')) {
+            $this->database->addColumn('oauth_cimd_clients', 'etag', "varchar(255) NOT NULL DEFAULT ''");
+        }
+        if (!$this->database->columnExists('oauth_cimd_clients', 'last_modified')) {
+            $this->database->addColumn('oauth_cimd_clients', 'last_modified', "varchar(128) NOT NULL DEFAULT ''");
+        }
+        if (!$this->database->columnExists('idempotency', 'request_hash')) {
+            $this->database->addColumn('idempotency', 'request_hash', "char(64) NOT NULL DEFAULT ''");
         }
         foreach (['oauth_requests', 'oauth_grants', 'oauth_codes', 'oauth_families', 'oauth_access_tokens', 'oauth_refresh_tokens'] as $table) {
             if (!$this->database->columnExists($table, 'client_revision')) {

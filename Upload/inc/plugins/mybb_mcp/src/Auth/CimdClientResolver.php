@@ -7,6 +7,7 @@ namespace MybbMcp\Auth;
 use MybbMcp\Auth\Cimd\CachePolicy;
 use MybbMcp\Auth\Cimd\CimdTransportException;
 use MybbMcp\Auth\Cimd\ClientIdentifierUrl;
+use MybbMcp\Auth\Cimd\ConditionalDocumentFetcher;
 use MybbMcp\Auth\Cimd\CurlDocumentFetcher;
 use MybbMcp\Auth\Cimd\DocumentFetchResult;
 use MybbMcp\Auth\Cimd\DocumentFetcher;
@@ -15,6 +16,7 @@ use MybbMcp\Auth\Cimd\NativeDnsResolver;
 use MybbMcp\Auth\Cimd\PublicIpPolicy;
 use MybbMcp\Config\Settings;
 use MybbMcp\Database\MybbDatabase;
+use MybbMcp\Runtime\AuditLogger;
 use MybbMcp\Runtime\RateLimiter;
 use MybbMcp\Support\Clock;
 
@@ -86,8 +88,32 @@ final class CimdClientResolver
             throw new OAuthException('invalid_request', 'Too many client metadata requests.', 429);
         }
 
+        $canRevalidate = $cached !== null
+            && $mirror !== null
+            && (int) $mirror['revoked_at'] === 0
+            && (string) ($cached['pending_metadata_hash'] ?? '') === '';
+        $cachedEtag = $canRevalidate ? trim((string) ($cached['etag'] ?? '')) : '';
+        $cachedLastModified = $canRevalidate ? trim((string) ($cached['last_modified'] ?? '')) : '';
+
         try {
-            $result = $this->fetcher->fetch($url);
+            $result = ($canRevalidate && $this->fetcher instanceof ConditionalDocumentFetcher && ($cachedEtag !== '' || $cachedLastModified !== ''))
+                ? $this->fetcher->fetchConditional($url, $cachedEtag !== '' ? $cachedEtag : null, $cachedLastModified !== '' ? $cachedLastModified : null)
+                : $this->fetcher->fetch($url);
+            if ($result->status === 304 && $canRevalidate) {
+                $now = Clock::now();
+                $expiresAt = $this->cachePolicy->expiresAt($result->headers, $now);
+                $newEtag = self::boundedHeader($result->headers['etag'] ?? $cachedEtag, 255);
+                $newLastModified = self::boundedHeader($result->headers['last-modified'] ?? $cachedLastModified, 128);
+                $this->database->update('oauth_cimd_clients', [
+                    'etag' => $newEtag,
+                    'last_modified' => $newLastModified,
+                    'fetched_at' => $now,
+                    'expires_at' => $expiresAt,
+                    'last_used_at' => $now,
+                ], "client_key='".$this->database->escape($key)."' AND client_id_url='".$this->database->escape($protocolId)."' AND pending_metadata_hash=''");
+
+                return $this->currentResolvedClient($key);
+            }
             $metadata = $this->decodeAndValidate($result, $protocolId, $url->host());
         } catch (CimdTransportException | \JsonException $exception) {
             error_log('MyBB MCP CIMD fetch rejected for host '.$url->host().': '.$this->safeReason($exception));
@@ -99,6 +125,8 @@ final class CimdClientResolver
         $metadataHash = $this->securityMetadataHash($normalized);
         $now = Clock::now();
         $expiresAt = $this->cachePolicy->expiresAt($result->headers, $now);
+        $etag = self::boundedHeader($result->headers['etag'] ?? '', 255);
+        $lastModified = self::boundedHeader($result->headers['last-modified'] ?? '', 128);
 
         if ($cached === null) {
             $this->database->insertIgnore('oauth_cimd_clients', [
@@ -107,6 +135,8 @@ final class CimdClientResolver
                 'metadata_json' => $metadataJson,
                 'metadata_hash' => $metadataHash,
                 'pending_metadata_hash' => '',
+                'etag' => $etag,
+                'last_modified' => $lastModified,
                 'fetched_at' => $now,
                 'expires_at' => $expiresAt,
                 'last_used_at' => $now,
@@ -157,6 +187,8 @@ final class CimdClientResolver
                 'metadata_json' => $metadataJson,
                 'metadata_hash' => $metadataHash,
                 'pending_metadata_hash' => '',
+                'etag' => $etag,
+                'last_modified' => $lastModified,
                 'fetched_at' => $now,
                 'expires_at' => $expiresAt,
                 'last_used_at' => $now,
@@ -164,6 +196,8 @@ final class CimdClientResolver
         } else {
             $this->database->update('oauth_cimd_clients', [
                 'metadata_json' => $metadataJson,
+                'etag' => $etag,
+                'last_modified' => $lastModified,
                 'fetched_at' => $now,
                 'expires_at' => $expiresAt,
                 'last_used_at' => $now,
@@ -212,6 +246,21 @@ final class CimdClientResolver
         $cached = $this->cimdRow($key);
 
         return $cached === null ? null : $this->resolvedFromRows($cached, $this->clientRow($key, true));
+    }
+
+    public function purgeCache(string $key): bool
+    {
+        if (!self::isInternalKey($key)) {
+            return false;
+        }
+
+        $this->database->update('oauth_cimd_clients', [
+            'expires_at' => 0,
+            'etag' => '',
+            'last_modified' => '',
+        ], "client_key='".$this->database->escape($key)."'");
+
+        return $this->database->affectedRows() > 0;
     }
 
     /** @return array<string, mixed>|null */
@@ -360,6 +409,22 @@ final class CimdClientResolver
             $this->database->update('oauth_access_tokens', ['revoked_at' => $now], $revisionWhere.' AND revoked_at=0');
             $this->database->update('oauth_refresh_tokens', ['revoked_at' => $now], $revisionWhere.' AND revoked_at=0');
         }
+        try {
+            if ($this->database->tableExists('audit')) {
+                (new AuditLogger($this->database))->logEvent(0, $key, 'oauth_cimd_metadata_changed', 'revoked', ['previous_revision' => substr($activeRevision, 0, 12)]);
+            }
+        } catch (\Throwable) {
+        }
+    }
+
+    private static function boundedHeader(string $value, int $maxLength): string
+    {
+        $trimmed = trim($value);
+        if ($trimmed === '' || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+            return '';
+        }
+
+        return substr($trimmed, 0, $maxLength);
     }
 
     private function safeReason(\Throwable $exception): string

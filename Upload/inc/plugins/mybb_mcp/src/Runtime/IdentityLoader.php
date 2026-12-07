@@ -58,12 +58,16 @@ final class IdentityLoader
             }
             $permissions = usergroup_permissions($gid);
             $displayGroup = (int) $user['displaygroup'] ?: (int) $user['usergroup'];
+            $displayPermissions = usergroup_displaygroup($displayGroup);
             $mybb->user = $user;
-            $mybb->usergroup = array_merge($permissions, usergroup_displaygroup($displayGroup));
+            $mybb->usergroup = is_array($displayPermissions) ? array_merge($permissions, $displayPermissions) : $permissions;
             $mybb->user['pms_total'] = (int) $mybb->user['totalpms'];
             $mybb->user['pms_unread'] = (int) $mybb->user['unreadpms'];
         }
 
+        if ((int) ($mybb->usergroup['isbannedgroup'] ?? 0) === 1) {
+            throw new AccessDenied('Banned accounts cannot use MCP.');
+        }
         if ((int) ($mybb->usergroup['canview'] ?? 0) !== 1) {
             throw new AccessDenied('This account cannot view the board.');
         }

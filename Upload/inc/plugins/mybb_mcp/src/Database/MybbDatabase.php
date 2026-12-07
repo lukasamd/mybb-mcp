@@ -36,7 +36,9 @@ final class MybbDatabase
         return $this->driver()->escape_string($value);
     }
 
-    /** @param array<string, mixed> $data */
+    /** @phpstan-impure
+     *  @param array<string, mixed> $data
+     */
     public function insert(string $table, array $data): int
     {
         $columns = implode(',', array_keys($data));
@@ -45,7 +47,9 @@ final class MybbDatabase
         return $this->affectedRows();
     }
 
-    /** @param array<string, mixed> $data */
+    /** @phpstan-impure
+     *  @param array<string, mixed> $data
+     */
     public function insertIgnore(string $table, array $data): bool
     {
         $columns = implode(',', array_keys($data));
@@ -61,12 +65,15 @@ final class MybbDatabase
         return $this->affectedRows() === 1;
     }
 
-    /** @param array<string, mixed> $data */
+    /** @phpstan-impure
+     *  @param array<string, mixed> $data
+     */
     public function update(string $table, array $data, string $where): bool
     {
         return (bool) $this->driver()->update_query('mcp_'.$table, $this->prepare($data), $where);
     }
 
+    /** @phpstan-impure */
     public function delete(string $table, string $where): bool
     {
         return (bool) $this->driver()->delete_query('mcp_'.$table, $where);
@@ -102,6 +109,20 @@ final class MybbDatabase
         return $this->driver()->query($sql);
     }
 
+    /** @phpstan-impure */
+    public function writeQuery(string $sql): mixed
+    {
+        return $this->driver()->write_query($sql);
+    }
+
+    public function buildCreateTableCollation(): string
+    {
+        return method_exists($this->db, 'build_create_table_collation')
+            ? (string) $this->driver()->build_create_table_collation()
+            : '';
+    }
+
+    /** @phpstan-impure */
     public function affectedRows(): int
     {
         return method_exists($this->db, 'affected_rows') ? (int) $this->driver()->affected_rows() : 0;
@@ -115,7 +136,9 @@ final class MybbDatabase
     public function indexExists(string $table, string $index): bool
     {
         if ($this->type() === 'sqlite') {
-            $query = $this->query("SELECT name FROM sqlite_master WHERE type='index' AND name='".$this->escape($index)."' LIMIT 1");
+            $query = $this->query(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='".$this->escape($this->table($table))."' AND name='".$this->escape($index)."' LIMIT 1",
+            );
 
             return $this->fetchOne($query) !== null;
         }

@@ -45,8 +45,8 @@ final class AccountTools
         if (!in_array($mode, ['new', 'today'], true)) {
             throw new ToolCallException('mode must be either new or today.');
         }
+        $order = new ThreadOrder('last_post', 'desc');
         $position = Cursor::decode($cursor);
-        $before = (int) ($position['tid'] ?? PHP_INT_MAX);
         $limit = Formats::limit($limit);
         $cutoff = $mode === 'new' ? (int) $mybb->user['lastvisit'] : TIME_NOW - 86400;
         $ids = $this->access->searchableForumIds();
@@ -54,23 +54,28 @@ final class AccountTools
             return ['items' => [], 'next_cursor' => null];
         }
 
-        $where = 't.fid IN ('.implode(',', $ids).") AND t.closed NOT LIKE 'moved|%' AND t.tid<".$before.' AND t.lastpost>='.$cutoff.' AND '.$this->access->visibleWhere('t');
-        $query = $db->simple_select('threads t', 't.*', $where, ['order_by' => 't.tid', 'order_dir' => 'DESC', 'limit' => $limit * 4]);
+        $where = $this->access->threadScopeWhere($ids, 't')
+            ." AND t.closed NOT LIKE 'moved|%'"
+            .' AND t.lastpost>='.$cutoff
+            .' AND '.$this->access->visibleWhere('t')
+            .$order->cursorWhere($position, static fn (string $value): string => $db->escape_string($value));
+        $query = $db->simple_select('threads t', 't.*', $where, $order->queryOptions() + ['limit' => $limit + 1]);
         $items = [];
+        $lastThread = null;
+        $hasMore = false;
         while ($thread = $db->fetch_array($query)) {
-            try {
-                $this->access->thread((int) $thread['tid']);
-            } catch (ToolCallException) {
-                continue;
-            }
-            $items[] = $this->thread($thread);
             if (count($items) === $limit) {
+                $hasMore = true;
                 break;
             }
+            $items[] = $this->thread($thread);
+            $lastThread = $thread;
         }
-        $last = end($items);
 
-        return ['items' => $items, 'next_cursor' => $last && count($items) === $limit ? Cursor::encode(['tid' => $last['id']]) : null];
+        return [
+            'items' => $items,
+            'next_cursor' => $hasMore && is_array($lastThread) ? Cursor::encode($order->cursorPayload($lastThread)) : null,
+        ];
     }
 
     /** @return array<string, mixed> */
@@ -78,32 +83,51 @@ final class AccountTools
     {
         global $db, $mybb;
 
+        $readableIds = $this->access->readableForumIds();
+        if ($readableIds === []) {
+            return ['items' => [], 'next_cursor' => null];
+        }
+
+        $order = new ThreadOrder('last_post', 'desc');
         $position = Cursor::decode($cursor);
-        $before = (int) ($position['tid'] ?? PHP_INT_MAX);
         $limit = Formats::limit($limit);
         $uid = (int) $mybb->user['uid'];
-        $query = $db->query('SELECT s.notification, t.*, tr.dateline AS thread_read, fr.dateline AS forum_read FROM '.TABLE_PREFIX.'threadsubscriptions s INNER JOIN '.TABLE_PREFIX.'threads t ON (t.tid=s.tid) LEFT JOIN '.TABLE_PREFIX.'threadsread tr ON (tr.tid=t.tid AND tr.uid='.$uid.') LEFT JOIN '.TABLE_PREFIX.'forumsread fr ON (fr.fid=t.fid AND fr.uid='.$uid.') WHERE s.uid='.$uid.' AND t.tid<'.$before.' ORDER BY t.tid DESC LIMIT 1000');
+        $where = 's.uid='.$uid
+            .' AND '.$this->access->threadScopeWhere($readableIds, 't')
+            ." AND t.closed NOT LIKE 'moved|%'"
+            .' AND '.$this->access->visibleWhere('t')
+            .$order->cursorWhere($position, static fn (string $value): string => $db->escape_string($value));
+        $query = $db->query(
+            'SELECT s.notification, t.*, tr.dateline AS thread_read, fr.dateline AS forum_read'
+            .' FROM '.TABLE_PREFIX.'threadsubscriptions s'
+            .' INNER JOIN '.TABLE_PREFIX.'threads t ON (t.tid=s.tid)'
+            .' LEFT JOIN '.TABLE_PREFIX.'threadsread tr ON (tr.tid=t.tid AND tr.uid='.$uid.')'
+            .' LEFT JOIN '.TABLE_PREFIX.'forumsread fr ON (fr.fid=t.fid AND fr.uid='.$uid.')'
+            .' WHERE '.$where
+            .' ORDER BY t.lastpost DESC, t.tid DESC LIMIT '.($limit + 1),
+        );
         $items = [];
-        $trackingDays = (int) $mybb->settings['threadreadcut'];
+        $lastThread = null;
+        $hasMore = false;
+        $trackingDays = (int) ($mybb->settings['threadreadcut'] ?? 0);
         $readCutoff = $trackingDays > 0 ? TIME_NOW - $trackingDays * 86400 : (int) $mybb->user['lastvisit'];
         while ($thread = $db->fetch_array($query)) {
-            try {
-                $this->access->thread((int) $thread['tid']);
-            } catch (ToolCallException) {
-                continue;
+            if (count($items) === $limit) {
+                $hasMore = true;
+                break;
             }
-            $lastRead = max($readCutoff, (int) $thread['thread_read'], (int) $thread['forum_read']);
+            $lastRead = max($readCutoff, (int) ($thread['thread_read'] ?? 0), (int) ($thread['forum_read'] ?? 0));
             $items[] = $this->thread($thread) + [
                 'notification' => match ((int) $thread['notification']) { 1 => 'email', 2 => 'private_message', default => 'none' },
                 'has_unread_posts' => (int) $thread['lastpost'] > $lastRead,
             ];
-            if (count($items) === $limit) {
-                break;
-            }
+            $lastThread = $thread;
         }
-        $last = end($items);
 
-        return ['items' => $items, 'next_cursor' => $last && count($items) === $limit ? Cursor::encode(['tid' => $last['id']]) : null];
+        return [
+            'items' => $items,
+            'next_cursor' => $hasMore && is_array($lastThread) ? Cursor::encode($order->cursorPayload($lastThread)) : null,
+        ];
     }
 
     /** @return array<string, mixed> */
@@ -144,21 +168,30 @@ final class AccountTools
         if ($folder_id === 1) {
             $where .= ' AND pm.status=0';
         }
-        $query = $db->query('SELECT pm.*, fu.username AS fromusername, tu.username AS tousername FROM '.TABLE_PREFIX.'privatemessages pm LEFT JOIN '.TABLE_PREFIX.'users fu ON (fu.uid=pm.fromid) LEFT JOIN '.TABLE_PREFIX.'users tu ON (tu.uid=pm.toid) WHERE '.$where.' ORDER BY pm.pmid DESC LIMIT '.$limit);
+        $query = $db->query('SELECT pm.*, fu.username AS fromusername, tu.username AS tousername FROM '.TABLE_PREFIX.'privatemessages pm LEFT JOIN '.TABLE_PREFIX.'users fu ON (fu.uid=pm.fromid) LEFT JOIN '.TABLE_PREFIX.'users tu ON (tu.uid=pm.toid) WHERE '.$where.' ORDER BY pm.pmid DESC LIMIT '.($limit + 1));
         $items = [];
+        $lastId = null;
+        $hasMore = false;
         while ($pm = $db->fetch_array($query)) {
+            if (count($items) === $limit) {
+                $hasMore = true;
+                break;
+            }
             $items[] = $this->privateMessage($pm, false);
+            $lastId = (int) $pm['pmid'];
         }
-        $last = end($items);
 
-        return ['items' => $items, 'next_cursor' => $last && count($items) === $limit ? Cursor::encode(['pmid' => $last['id']]) : null];
+        return ['items' => $items, 'next_cursor' => $hasMore && $lastId !== null ? Cursor::encode(['pmid' => $lastId]) : null];
     }
 
     /** @return array<string, mixed> */
-    public function getPrivateMessage(int $message_id): array
+    public function getPrivateMessage(int $message_id, string $format = 'mycode'): array
     {
         global $db, $mybb;
 
+        if (!in_array($format, ['mycode', 'plain_text'], true)) {
+            throw new ToolCallException('format must be either mycode or plain_text.');
+        }
         $this->requirePrivateMessages();
         $query = $db->query('SELECT pm.*, fu.username AS fromusername, tu.username AS tousername FROM '.TABLE_PREFIX.'privatemessages pm LEFT JOIN '.TABLE_PREFIX.'users fu ON (fu.uid=pm.fromid) LEFT JOIN '.TABLE_PREFIX.'users tu ON (tu.uid=pm.toid) WHERE pm.pmid='.(int) $message_id.' AND pm.uid='.(int) $mybb->user['uid'].' LIMIT 1');
         $pm = $db->fetch_array($query);
@@ -166,7 +199,7 @@ final class AccountTools
             throw new ToolCallException('The private message does not exist or is not accessible.');
         }
 
-        return $this->privateMessage($pm, true);
+        return $this->privateMessage($pm, true, $format);
     }
 
     public function requirePrivateMessages(): void
@@ -184,10 +217,13 @@ final class AccountTools
         global $mybb;
 
         $folders = [0 => 'Inbox', 1 => 'Unread', 2 => 'Sent Items', 3 => 'Drafts', 4 => 'Trash Can'];
-        foreach (explode('$%%$', (string) $mybb->user['pmfolders']) as $value) {
+        foreach (explode('$%%$', (string) ($mybb->user['pmfolders'] ?? '')) as $value) {
             $parts = explode('**', $value, 2);
-            if (count($parts) === 2 && (int) $parts[0] >= 5) {
-                $folders[(int) $parts[0]] = (string) $parts[1];
+            if (count($parts) === 2 && trim($parts[1]) !== '') {
+                $fid = (int) $parts[0];
+                if ($fid >= 2) {
+                    $folders[$fid] = trim($parts[1]);
+                }
             }
         }
 
@@ -199,27 +235,48 @@ final class AccountTools
      */
     private function thread(array $thread): array
     {
-        return ['id' => (int) $thread['tid'], 'forum_id' => (int) $thread['fid'], 'subject' => (string) $thread['subject'], 'author_id' => (int) $thread['uid'], 'author' => (string) $thread['username'], 'last_post_at' => Formats::date($thread['lastpost']), 'reply_count' => (int) $thread['replies'], 'url' => Formats::url(get_thread_link((int) $thread['tid']))];
+        $prefixId = (int) ($thread['prefix'] ?? 0);
+
+        return [
+            'id' => (int) $thread['tid'],
+            'forum_id' => (int) $thread['fid'],
+            'prefix_id' => $prefixId > 0 ? $prefixId : null,
+            'prefix' => $prefixId > 0 ? $this->access->threadPrefixName($prefixId) : null,
+            'subject' => (string) $thread['subject'],
+            'author_id' => (int) $thread['uid'],
+            'author' => (string) $thread['username'],
+            'closed' => !empty($thread['closed']),
+            'sticky' => !empty($thread['sticky']),
+            'last_post_at' => Formats::date($thread['lastpost']),
+            'reply_count' => (int) $thread['replies'],
+            'url' => Formats::url(get_thread_link((int) $thread['tid'])),
+        ];
     }
 
     /** @param array<string, mixed> $pm
      *  @return array<string, mixed>
      */
-    private function privateMessage(array $pm, bool $body): array
+    private function privateMessage(array $pm, bool $body, string $format = 'mycode'): array
     {
+        $dbFolder = (int) $pm['folder'];
+        $apiFolderId = $dbFolder === 1 ? 0 : $dbFolder;
         $result = [
             'id' => (int) $pm['pmid'],
-            'folder_id' => (int) $pm['folder'],
+            'folder_id' => $apiFolderId,
             'subject' => (string) $pm['subject'],
             'from_user_id' => (int) $pm['fromid'],
-            'from_username' => (string) $pm['fromusername'],
+            'from_username' => (string) ($pm['fromusername'] ?? ''),
             'to_user_id' => (int) $pm['toid'],
-            'to_username' => (string) $pm['tousername'],
+            'to_username' => (string) ($pm['tousername'] ?? ''),
             'sent_at' => Formats::date($pm['dateline']),
-            'is_unread' => (int) $pm['status'] === 0 && (int) $pm['folder'] === 1,
+            'is_unread' => (int) $pm['status'] === 0 && $dbFolder === 1,
         ];
         if ($body) {
-            $result['message_mycode'] = (string) $pm['message'];
+            if ($format === 'plain_text') {
+                $result['message_text'] = Formats::stripMyCode((string) $pm['message']);
+            } else {
+                $result['message_mycode'] = (string) $pm['message'];
+            }
             $recipients = my_unserialize((string) $pm['recipients'], false);
             $result['recipient_ids'] = is_array($recipients) ? array_values(array_map('intval', $recipients['to'] ?? [])) : [];
             if ((int) $pm['fromid'] === (int) ($GLOBALS['mybb']->user['uid'] ?? 0)) {

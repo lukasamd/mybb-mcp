@@ -34,6 +34,9 @@ final class SchemaInstallerTest extends TestCase
         self::assertStringContainsString('mybb_mcp_oauth_cimd_clients', $sql);
         self::assertStringContainsString('client_id_url text NOT NULL', $sql);
         self::assertStringContainsString("pending_metadata_hash char(64) NOT NULL DEFAULT ''", $sql);
+        self::assertStringContainsString("etag varchar(255) NOT NULL DEFAULT ''", $sql);
+        self::assertStringContainsString("last_modified varchar(128) NOT NULL DEFAULT ''", $sql);
+        self::assertStringContainsString("request_hash char(64) NOT NULL DEFAULT ''", $sql);
         self::assertStringContainsString("client_revision char(64) NOT NULL DEFAULT ''", $sql);
         self::assertStringContainsString('oauth_cimd_clients_expiry', $sql);
         self::assertStringContainsString('mybb_mcp_sessions', $sql);
@@ -86,6 +89,9 @@ final class SchemaInstallerTest extends TestCase
         self::assertContains("ALTER mcp_oauth_access_tokens ADD client_revision char(64) NOT NULL DEFAULT ''", $driver->queries);
         self::assertContains("ALTER mcp_oauth_refresh_tokens ADD client_revision char(64) NOT NULL DEFAULT ''", $driver->queries);
         self::assertContains("ALTER mcp_oauth_cimd_clients ADD pending_metadata_hash char(64) NOT NULL DEFAULT ''", $driver->queries);
+        self::assertContains("ALTER mcp_oauth_cimd_clients ADD etag varchar(255) NOT NULL DEFAULT ''", $driver->queries);
+        self::assertContains("ALTER mcp_oauth_cimd_clients ADD last_modified varchar(128) NOT NULL DEFAULT ''", $driver->queries);
+        self::assertContains("ALTER mcp_idempotency ADD request_hash char(64) NOT NULL DEFAULT ''", $driver->queries);
     }
 }
 

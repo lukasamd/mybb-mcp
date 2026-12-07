@@ -11,10 +11,12 @@ final class Scopes
     public const PM_READ = 'pm:read';
     public const PM_WRITE = 'pm:write';
     public const PROFILE_READ = 'profile:read';
+    public const MOD_READ = 'mod:read';
+    public const MOD_WRITE = 'mod:write';
     public const OFFLINE_ACCESS = 'offline_access';
 
     /** @return list<string> */
-    public static function all(bool $includeOffline = true): array
+    public static function all(bool $includeOffline = true, ?bool $includeModeration = null): array
     {
         $scopes = [
             self::FORUM_READ,
@@ -23,6 +25,16 @@ final class Scopes
             self::PM_WRITE,
             self::PROFILE_READ,
         ];
+
+        $moderation = $includeModeration ?? Settings::moderationEnabled();
+        if ($moderation) {
+            if (Settings::moderationReadEnabled() || $includeModeration === true) {
+                $scopes[] = self::MOD_READ;
+            }
+            if (Settings::moderationWriteEnabled() || $includeModeration === true) {
+                $scopes[] = self::MOD_WRITE;
+            }
+        }
 
         if ($includeOffline) {
             $scopes[] = self::OFFLINE_ACCESS;
@@ -37,7 +49,7 @@ final class Scopes
     public static function normalize(string|array $scopes): array
     {
         $values = is_array($scopes) ? $scopes : preg_split('/\s+/', trim($scopes));
-        $allowed = array_flip(self::all());
+        $allowed = array_flip(self::all(true, true));
         $result = [];
 
         foreach ($values ?: [] as $scope) {

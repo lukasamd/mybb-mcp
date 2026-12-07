@@ -7,6 +7,7 @@ namespace MybbMcp\Auth;
 use MybbMcp\Config\Scopes;
 use MybbMcp\Config\Settings;
 use MybbMcp\Database\MybbDatabase;
+use MybbMcp\Runtime\AuditLogger;
 use MybbMcp\Support\Clock;
 use MybbMcp\Support\Random;
 
@@ -62,11 +63,18 @@ final class OAuthService
             throw new OAuthException('invalid_request', 'PKCE with code_challenge_method=S256 is required.');
         }
 
-        $scopeValue = self::stringParameter($parameters, 'scope');
-        $requestedScopes = Scopes::normalize($scopeValue);
+        $scopeValue = trim(self::stringParameter($parameters, 'scope'));
         $clientScopes = $client->requestedScopes;
-        if (!Scopes::isValid($scopeValue) || array_diff($requestedScopes, $clientScopes) !== []) {
-            throw new OAuthException('invalid_scope', 'The requested scope is invalid for this client.');
+        if ($scopeValue === '') {
+            $requestedScopes = $clientScopes;
+            if ($requestedScopes === []) {
+                throw new OAuthException('invalid_scope', 'The requested scope is invalid for this client.');
+            }
+        } else {
+            $requestedScopes = Scopes::normalize($scopeValue);
+            if (!Scopes::isValid($scopeValue) || array_diff($requestedScopes, $clientScopes) !== []) {
+                throw new OAuthException('invalid_scope', 'The requested scope is invalid for this client.');
+            }
         }
 
         $requestToken = Random::token(32);
@@ -136,10 +144,12 @@ final class OAuthService
         }
 
         if (!$approved) {
-            return self::appendQuery((string) $request['redirect_uri'], [
-                'error' => 'access_denied',
-                'state' => (string) $request['state_value'],
-            ]);
+            $query = ['error' => 'access_denied'];
+            if ((string) $request['state_value'] !== '') {
+                $query['state'] = (string) $request['state_value'];
+            }
+
+            return self::appendQuery((string) $request['redirect_uri'], $query);
         }
 
         $grantId = $this->upsertGrant($request, $userId);
@@ -164,10 +174,12 @@ final class OAuthService
             throw new OAuthException('invalid_request', 'The client metadata changed during authorization.');
         }
 
-        return self::appendQuery((string) $request['redirect_uri'], [
-            'code' => $code,
-            'state' => (string) $request['state_value'],
-        ]);
+        $query = ['code' => $code];
+        if ((string) $request['state_value'] !== '') {
+            $query['state'] = (string) $request['state_value'];
+        }
+
+        return self::appendQuery((string) $request['redirect_uri'], $query);
     }
 
     /** @param array<string, mixed> $parameters
@@ -214,10 +226,12 @@ final class OAuthService
             throw new OAuthException('invalid_token', 'The access token is no longer active.', 401);
         }
 
-        $this->database->update('oauth_access_tokens', ['last_used_at' => $now], "token_hash='".$this->database->escape((string) $token['token_hash'])."'");
-        $this->database->update('oauth_clients', ['last_used_at' => $now], "client_id='".$this->database->escape((string) $token['client_id'])."'");
-        if (CimdClientResolver::isInternalKey((string) $token['client_id'])) {
-            $this->database->update('oauth_cimd_clients', ['last_used_at' => $now], "client_key='".$this->database->escape((string) $token['client_id'])."'");
+        if ((int) ($token['last_used_at'] ?? 0) < $now - 60) {
+            $this->database->update('oauth_access_tokens', ['last_used_at' => $now], "token_hash='".$this->database->escape((string) $token['token_hash'])."'");
+            $this->database->update('oauth_clients', ['last_used_at' => $now], "client_id='".$this->database->escape((string) $token['client_id'])."' AND last_used_at<".($now - 60));
+            if (CimdClientResolver::isInternalKey((string) $token['client_id'])) {
+                $this->database->update('oauth_cimd_clients', ['last_used_at' => $now], "client_key='".$this->database->escape((string) $token['client_id'])."' AND last_used_at<".($now - 60));
+            }
         }
 
         return $token;
@@ -262,7 +276,20 @@ final class OAuthService
         }
     }
 
-    public function revokeClient(string $clientId): void
+    public function revokeGrantByAdmin(string $grantId, int $adminUid = 0): bool
+    {
+        $grant = $this->one('mcp_oauth_grants', 'grant_id', $grantId);
+        if ($grant === null || (int) $grant['revoked_at'] !== 0) {
+            return false;
+        }
+
+        $this->revokeGrant($grantId, (int) $grant['uid']);
+        $this->auditSecurityEvent($adminUid, (string) $grant['client_id'], 'oauth_grant_revoked_admin', 'revoked', ['target_uid' => (int) $grant['uid']]);
+
+        return true;
+    }
+
+    public function revokeClient(string $clientId, int $adminUid = 0): void
     {
         $now = Clock::now();
         $escaped = $this->database->escape($clientId);
@@ -271,6 +298,12 @@ final class OAuthService
         foreach ($this->database->fetchAll($query) as $grant) {
             $this->revokeGrant((string) $grant['grant_id'], (int) $grant['uid']);
         }
+        $this->auditSecurityEvent($adminUid, $clientId, 'oauth_client_revoked', 'revoked');
+    }
+
+    public function userCanAuthorize(int $userId): bool
+    {
+        return $this->userMayAuthorize($userId);
     }
 
     /** @return list<array<string, mixed>> */
@@ -300,8 +333,13 @@ final class OAuthService
         $code = self::stringParameter($parameters, 'code');
         $record = $this->one('mcp_oauth_codes', 'code_hash', self::hashToken($code));
         $now = Clock::now();
-        if ($record === null || (int) $record['consumed_at'] !== 0 || (int) $record['expires_at'] <= $now) {
+        if ($record === null || (int) $record['expires_at'] <= $now) {
             throw new OAuthException('invalid_grant', 'The authorization code is invalid or expired.');
+        }
+        if ((int) $record['consumed_at'] !== 0) {
+            $this->revokeFamiliesForGrant((string) $record['grant_id'], 'code_reuse');
+            $this->auditSecurityEvent((int) $record['uid'], (string) $record['client_id'], 'oauth_code_reuse', 'revoked');
+            throw new OAuthException('invalid_grant', 'The authorization code has already been consumed.');
         }
         if (!hash_equals((string) $record['client_id'], $client->key)
             || !$this->revisionMatches($client, (string) $record['client_revision'])
@@ -311,8 +349,15 @@ final class OAuthService
             throw new OAuthException('invalid_grant', 'The authorization code binding is invalid.');
         }
 
+        $grant = $this->one('mcp_oauth_grants', 'grant_id', (string) $record['grant_id']);
+        if ($grant === null || (int) $grant['revoked_at'] !== 0 || !$this->userMayAuthorize((int) $record['uid'])) {
+            throw new OAuthException('invalid_grant', 'The authorization grant is no longer active.');
+        }
+
         $this->database->update('oauth_codes', ['consumed_at' => $now], "code_hash='".$this->database->escape((string) $record['code_hash'])."' AND consumed_at=0 AND expires_at>=".$now);
         if ($this->database->affectedRows() !== 1) {
+            $this->revokeFamiliesForGrant((string) $record['grant_id'], 'code_reuse');
+            $this->auditSecurityEvent((int) $record['uid'], (string) $record['client_id'], 'oauth_code_reuse', 'revoked');
             throw new OAuthException('invalid_grant', 'The authorization code has already been consumed.');
         }
 
@@ -359,14 +404,16 @@ final class OAuthService
         $now = Clock::now();
         if ((int) $record['used_at'] !== 0 || (int) $record['revoked_at'] !== 0) {
             $this->revokeFamily((string) $record['family_id'], 'refresh_reuse');
+            $this->auditSecurityEvent((int) $record['uid'], (string) $record['client_id'], 'oauth_refresh_reuse', 'revoked');
             throw new OAuthException('invalid_grant', 'Refresh token reuse was detected.');
         }
         $client = $this->clients->resolveProtocolId(self::stringParameter($parameters, 'client_id'));
+        $requestedResource = self::stringParameter($parameters, 'resource');
         if ((int) $record['expires_at'] <= $now
             || $client === null
             || !hash_equals((string) $record['client_id'], $client->key)
             || !$this->revisionMatches($client, (string) $record['client_revision'])
-            || !hash_equals((string) $record['resource_uri'], self::stringParameter($parameters, 'resource'))) {
+            || ($requestedResource !== '' && !hash_equals((string) $record['resource_uri'], $requestedResource))) {
             throw new OAuthException('invalid_grant', 'The refresh token is expired or has an invalid binding.');
         }
 
@@ -383,6 +430,7 @@ final class OAuthService
         $this->database->update('oauth_refresh_tokens', ['used_at' => $now], "token_hash='".$this->database->escape((string) $record['token_hash'])."' AND used_at=0 AND revoked_at=0");
         if ($this->database->affectedRows() !== 1) {
             $this->revokeFamily((string) $record['family_id'], 'refresh_reuse');
+            $this->auditSecurityEvent((int) $record['uid'], (string) $record['client_id'], 'oauth_refresh_reuse', 'revoked');
             throw new OAuthException('invalid_grant', 'Refresh token reuse was detected.');
         }
 
@@ -508,7 +556,44 @@ final class OAuthService
             return false;
         }
 
+        if ($this->isBannedGroup((int) $user['usergroup'])) {
+            return false;
+        }
+
         return Settings::userInAllowedGroup((int) $user['usergroup'], (string) $user['additionalgroups']);
+    }
+
+    private function isBannedGroup(int $primaryGroupId): bool
+    {
+        $cache = $GLOBALS['cache'] ?? null;
+        if (!is_object($cache) || !method_exists($cache, 'read')) {
+            return false;
+        }
+        $groups = $cache->read('usergroups');
+        if (!is_array($groups) || !isset($groups[$primaryGroupId]) || !is_array($groups[$primaryGroupId])) {
+            return false;
+        }
+
+        return (int) ($groups[$primaryGroupId]['isbannedgroup'] ?? 0) === 1;
+    }
+
+    private function revokeFamiliesForGrant(string $grantId, string $reason): void
+    {
+        $query = $this->database->select('mcp_oauth_families', 'family_id', "grant_id='".$this->database->escape($grantId)."' AND revoked_at=0");
+        foreach ($this->database->fetchAll($query) as $family) {
+            $this->revokeFamily((string) $family['family_id'], $reason);
+        }
+    }
+
+    /** @param array<string, mixed> $metadata */
+    private function auditSecurityEvent(int $userId, string $clientId, string $event, string $status, array $metadata = []): void
+    {
+        try {
+            if ($this->database->tableExists('audit')) {
+                (new AuditLogger($this->database))->logEvent($userId, $clientId, $event, $status, $metadata);
+            }
+        } catch (\Throwable) {
+        }
     }
 
     private function revokeFamily(string $familyId, string $reason): void

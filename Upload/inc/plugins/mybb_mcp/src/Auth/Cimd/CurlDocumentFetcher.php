@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace MybbMcp\Auth\Cimd;
 
-final class CurlDocumentFetcher implements DocumentFetcher
+final class CurlDocumentFetcher implements ConditionalDocumentFetcher
 {
     private const MAX_BODY_BYTES = 5120;
     private const MAX_HEADER_BYTES = 16384;
-    private const CACHE_HEADERS = ['cache-control', 'expires', 'age'];
+    private const CACHE_HEADERS = ['cache-control', 'expires', 'age', 'etag', 'last-modified'];
 
     public function __construct(
         private readonly DnsResolver $dnsResolver = new NativeDnsResolver(),
@@ -23,6 +23,14 @@ final class CurlDocumentFetcher implements DocumentFetcher
 
     public function fetch(ClientIdentifierUrl $url): DocumentFetchResult
     {
+        return $this->fetchConditional($url);
+    }
+
+    public function fetchConditional(
+        ClientIdentifierUrl $url,
+        ?string $etag = null,
+        ?string $lastModified = null,
+    ): DocumentFetchResult {
         if (!extension_loaded('curl') || !function_exists('curl_init')) {
             throw new CimdTransportException('curl_unavailable', 'The cURL extension is required to retrieve CIMD documents.');
         }
@@ -86,13 +94,21 @@ final class CurlDocumentFetcher implements DocumentFetcher
             return $lineLength;
         };
 
+        $requestHeaders = ['Accept: application/json, application/*+json'];
+        if ($etag !== null && $etag !== '' && preg_match('/^[\x21-\x7E\t ]{1,255}$/D', $etag) === 1) {
+            $requestHeaders[] = 'If-None-Match: '.$etag;
+        }
+        if ($lastModified !== null && $lastModified !== '' && preg_match('/^[\x21-\x7E\t ]{1,128}$/D', $lastModified) === 1) {
+            $requestHeaders[] = 'If-Modified-Since: '.$lastModified;
+        }
+
         $options = [
             CURLOPT_URL => $targetUrl,
             CURLOPT_HTTPGET => true,
             CURLOPT_RETURNTRANSFER => false,
             CURLOPT_WRITEFUNCTION => $writeBody,
             CURLOPT_HEADERFUNCTION => $writeHeader,
-            CURLOPT_HTTPHEADER => ['Accept: application/json, application/*+json'],
+            CURLOPT_HTTPHEADER => $requestHeaders,
             CURLOPT_USERAGENT => 'MyBB-MCP-CIMD',
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_MAXREDIRS => 0,
@@ -135,6 +151,9 @@ final class CurlDocumentFetcher implements DocumentFetcher
             }
             if ($success === false) {
                 throw new CimdTransportException('http_failed', 'The CIMD HTTP request failed.');
+            }
+            if ($status === 304 && (($etag !== null && $etag !== '') || ($lastModified !== null && $lastModified !== ''))) {
+                return new DocumentFetchResult(304, '', '', $this->cacheHeaders($headers));
             }
             if ($status !== 200) {
                 throw new CimdTransportException('unexpected_http_status', 'The CIMD endpoint did not return HTTP 200.');

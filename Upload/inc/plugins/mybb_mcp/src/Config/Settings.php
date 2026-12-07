@@ -13,6 +13,13 @@ final class Settings
         'get_thread',
         'list_posts',
         'get_post',
+        'list_announcements',
+        'get_board_stats',
+        'list_thread_prefixes',
+        'get_user',
+        'search_users',
+        'list_user_threads',
+        'list_user_posts',
         'get_current_user',
         'list_recent_threads',
         'list_subscribed_threads',
@@ -22,6 +29,20 @@ final class Settings
         'send_private_message',
         'create_thread',
         'create_post',
+        'edit_post',
+        'subscribe_thread',
+        'unsubscribe_thread',
+        'list_unapproved_threads',
+        'list_unapproved_posts',
+        'moderate_thread',
+        'moderate_post',
+    ];
+
+    public const DEFAULT_DISABLED_TOOLS = [
+        'list_unapproved_threads',
+        'list_unapproved_posts',
+        'moderate_thread',
+        'moderate_post',
     ];
 
     public static function enabled(): bool
@@ -66,7 +87,37 @@ final class Settings
     public static function toolEnabled(string $name): bool
     {
         return in_array($name, self::TOOL_NAMES, true)
-            && self::bool('mybb_mcp_tool_'.$name, true);
+            && self::bool('mybb_mcp_tool_'.$name, !in_array($name, self::DEFAULT_DISABLED_TOOLS, true));
+    }
+
+    public static function moderationReadEnabled(): bool
+    {
+        return self::toolEnabled('list_unapproved_threads') || self::toolEnabled('list_unapproved_posts');
+    }
+
+    public static function moderationWriteEnabled(): bool
+    {
+        return self::toolEnabled('moderate_thread') || self::toolEnabled('moderate_post');
+    }
+
+    public static function moderationEnabled(): bool
+    {
+        return self::moderationReadEnabled() || self::moderationWriteEnabled();
+    }
+
+    public static function publicBodySearchEnabled(): bool
+    {
+        return self::bool('mybb_mcp_public_body_search', false);
+    }
+
+    public static function searchLimit(): int
+    {
+        return self::boundedInt('mybb_mcp_search_limit', 20, 1, 300);
+    }
+
+    public static function auditRetentionDays(): int
+    {
+        return self::boundedInt('mybb_mcp_audit_retention_days', 90, 0, 3650);
     }
 
     /** @return list<int> */

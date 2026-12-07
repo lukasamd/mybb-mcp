@@ -232,8 +232,26 @@ final class CimdMemoryDatabase
         return $query->rows[$query->offset++] ?? false;
     }
 
+    public function table_exists(string $table): bool
+    {
+        return isset($this->tables[$table]);
+    }
+
     public function write_query(string $sql): bool
     {
+        if (preg_match('/^UPDATE mybb_(mcp_[a-z_]+) SET request_count=request_count\+1 WHERE (.+)$/s', $sql, $updateMatches) === 1) {
+            $table = $updateMatches[1];
+            $where = $updateMatches[2];
+            $this->affected = 0;
+            foreach ($this->tables[$table] ?? [] as $index => $row) {
+                if ($this->matches($row, $where)) {
+                    $this->tables[$table][$index]['request_count'] = (int) ($row['request_count'] ?? 0) + 1;
+                    ++$this->affected;
+                }
+            }
+
+            return true;
+        }
         if (preg_match('/^INSERT(?: IGNORE)? INTO mybb_(mcp_[a-z_]+) \(([^)]+)\) VALUES \((.*)\)$/s', $sql, $matches) !== 1) {
             throw new \RuntimeException('Unexpected SQL in CIMD test: '.$sql);
         }

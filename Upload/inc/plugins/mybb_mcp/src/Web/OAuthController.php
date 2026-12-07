@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MybbMcp\Web;
 
 use MybbMcp\Auth\ClientRegistry;
+use MybbMcp\Auth\JweKeyException;
 use MybbMcp\Auth\OAuthException;
 use MybbMcp\Auth\OAuthMetadata;
 use MybbMcp\Auth\OAuthService;
@@ -14,23 +15,44 @@ use MybbMcp\Runtime\RateLimiter;
 
 final class OAuthController
 {
+    private const CORS_ACTIONS = [
+        'authorization-server-metadata',
+        'protected-resource-metadata',
+        'register',
+        'token',
+        'revoke',
+    ];
+
     public function handle(): void
     {
         global $lang, $mybb;
-
-        $lang->load('mybb_mcp');
 
         header('Cache-Control: no-store');
         header('X-Content-Type-Options: nosniff');
         header('X-Frame-Options: DENY');
         header('Referrer-Policy: no-referrer');
         header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+
         $action = (string) $mybb->get_input('action');
+        $isApiAction = in_array($action, self::CORS_ACTIONS, true);
+        if ($isApiAction) {
+            $this->emitCorsHeaders(strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS');
+            if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
+                http_response_code(204);
+                exit;
+            }
+        }
+
+        if (!Settings::enabled()) {
+            $this->json(['error' => 'temporarily_unavailable', 'error_description' => 'The MCP server is disabled.'], 503);
+        }
+
         if (in_array($action, ['authorization-server-metadata', 'protected-resource-metadata'], true)) {
             $this->metadata($action);
         }
-        if (!Settings::enabled()) {
-            $this->json(['error' => 'temporarily_unavailable', 'error_description' => 'The MCP server is disabled.'], 503);
+
+        if ($action === 'authorize' && is_object($lang) && method_exists($lang, 'load')) {
+            $lang->load('mybb_mcp');
         }
 
         try {
@@ -41,12 +63,24 @@ final class OAuthController
                 'revoke' => $this->revoke(),
                 default => $this->json(['error' => 'invalid_request', 'error_description' => 'Unknown OAuth endpoint.'], 404),
             };
+        } catch (JweKeyException $exception) {
+            error_log('MyBB MCP token encryption is unavailable: '.$exception->getMessage());
+            if ($action === 'authorize') {
+                $this->htmlError('Token encryption is currently unavailable.', 503);
+            }
+            $this->json(['error' => 'temporarily_unavailable', 'error_description' => 'Token encryption is unavailable.'], 503);
         } catch (OAuthException $exception) {
+            if ($action === 'authorize') {
+                $this->htmlError($exception->getMessage(), $exception->status);
+            }
             $this->json($exception->payload(), $exception->status);
         } catch (\JsonException) {
             $this->json(['error' => 'invalid_request', 'error_description' => 'The JSON request is invalid.'], 400);
         } catch (\Throwable $exception) {
             error_log('MyBB MCP OAuth error: '.$exception->getMessage());
+            if ($action === 'authorize') {
+                $this->htmlError('The authorization request could not be processed.', 500);
+            }
             $this->json(['error' => 'server_error', 'error_description' => 'The OAuth request could not be processed.'], 500);
         }
     }
@@ -68,16 +102,13 @@ final class OAuthController
         if ($length > 32768) {
             throw new OAuthException('invalid_request', 'The registration request is too large.', 413);
         }
-        $limiter = new RateLimiter(MybbDatabase::fromGlobals());
-        if (!$limiter->consume('oauth-register:'.get_ip(), 20, 60)) {
-            throw new OAuthException('invalid_request', 'Too many client registration requests.', 429);
-        }
+        $this->consumeRateLimit('oauth-register:'.get_ip(), 20, 'Too many client registration requests.');
         $raw = file_get_contents('php://input', false, null, 0, 32769);
         if (is_string($raw) && strlen($raw) > 32768) {
             throw new OAuthException('invalid_request', 'The registration request is too large.', 413);
         }
         $metadata = json_decode(is_string($raw) ? $raw : '', true, 16, JSON_THROW_ON_ERROR);
-        if (!is_array($metadata)) {
+        if (!is_array($metadata) || array_is_list($metadata)) {
             throw new OAuthException('invalid_client_metadata', 'Client metadata must be a JSON object.');
         }
         $client = (new ClientRegistry(MybbDatabase::fromGlobals()))->register($metadata);
@@ -100,6 +131,7 @@ final class OAuthController
         $requestToken = trim((string) $mybb->get_input('request'));
         $oauth = OAuthService::fromGlobals();
         if ($requestToken === '') {
+            $this->consumeRateLimit('oauth-authorize:'.get_ip(), 30, 'Too many authorization requests.');
             /** @var array<string, mixed> $parameters */
             $parameters = $_GET;
             unset($parameters['action'], $parameters['request']);
@@ -114,6 +146,10 @@ final class OAuthController
             exit;
         }
 
+        if (!$oauth->userCanAuthorize((int) $mybb->user['uid'])) {
+            throw new OAuthException('access_denied', 'This account is not allowed to use MCP.', 403);
+        }
+
         $request = $oauth->pendingRequest($requestToken);
         $this->consent($requestToken, $request);
     }
@@ -121,6 +157,7 @@ final class OAuthController
     private function token(): never
     {
         $this->requireFormPost();
+        $this->consumeRateLimit('oauth-token:'.get_ip(), 60, 'Too many token requests.');
         $result = OAuthService::fromGlobals()->exchange($_POST);
         $this->json($result);
     }
@@ -128,6 +165,7 @@ final class OAuthController
     private function revoke(): never
     {
         $this->requireFormPost();
+        $this->consumeRateLimit('oauth-revoke:'.get_ip(), 60, 'Too many revocation requests.');
         $token = $_POST['token'] ?? '';
         if (!is_string($token)) {
             throw new OAuthException('invalid_request', 'The token parameter must be a string.');
@@ -156,13 +194,67 @@ final class OAuthController
         $postKey = htmlspecialchars((string) $mybb->post_code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $scopes = '';
         foreach (preg_split('/\s+/', trim((string) $request['scopes']), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $scope) {
-            $scopes .= '<li><code>'.htmlspecialchars($scope, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</code></li>';
+            $languageKey = 'mybb_mcp_scope_'.str_replace([':', '-'], '_', $scope);
+            $label = isset($lang->$languageKey) ? (string) $lang->$languageKey : $scope;
+            $isSensitive = str_ends_with($scope, ':write') || str_starts_with($scope, 'pm:') || str_starts_with($scope, 'mod:');
+            $class = $isSensitive ? ' class="scope-sensitive"' : '';
+            $scopes .= '<li'.$class.'><strong>'.htmlspecialchars($label, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</strong> <code>'.htmlspecialchars($scope, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</code></li>';
         }
         header('Content-Type: text/html; charset=utf-8');
         $title = htmlspecialchars((string) $lang->mybb_mcp_oauth_authorize_title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $htmlLanguage = strtolower((string) $mybb->settings['bblanguage']) === 'polish' ? 'pl' : 'en';
-        echo '<!doctype html><html lang="'.$htmlLanguage.'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'.$title.'</title><style>body{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#222}main{border:1px solid #ccc;border-radius:.6rem;padding:1.5rem}code{overflow-wrap:anywhere}.destination{padding:.75rem;background:#f5f5f5;border-radius:.3rem}button{font:inherit;padding:.65rem 1rem;margin:.3rem}.approve{background:#176b36;color:#fff;border:0;border-radius:.3rem}</style></head><body><main><h1>'.$title.'</h1><p><strong>'.$client.'</strong> '.htmlspecialchars((string) $lang->mybb_mcp_oauth_requests_access, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p>'.$identity.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_requested_permissions, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><ul>'.$scopes.'</ul>'.$redirectNotice.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_revoke_later, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><form method="post" action="mcp-oauth.php?action=authorize"><input type="hidden" name="my_post_key" value="'.$postKey.'"><input type="hidden" name="request" value="'.$token.'"><button class="approve" name="decision" value="approve">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_authorize, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button><button name="decision" value="deny">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_deny, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button></form></main></body></html>';
+        $htmlLanguage = $this->htmlLanguage();
+        echo '<!doctype html><html lang="'.$htmlLanguage.'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'.$title.'</title><style>body{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#222}main{border:1px solid #ccc;border-radius:.6rem;padding:1.5rem}code{overflow-wrap:anywhere;font-size:.9em;color:#555}li{margin:.35rem 0}.scope-sensitive strong{color:#9a3412}.destination{padding:.75rem;background:#f5f5f5;border-radius:.3rem}button{font:inherit;padding:.65rem 1rem;margin:.3rem;cursor:pointer}.approve{background:#176b36;color:#fff;border:0;border-radius:.3rem}</style></head><body><main><h1>'.$title.'</h1><p><strong>'.$client.'</strong> '.htmlspecialchars((string) $lang->mybb_mcp_oauth_requests_access, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p>'.$identity.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_requested_permissions, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><ul>'.$scopes.'</ul>'.$redirectNotice.'<p>'.htmlspecialchars((string) $lang->mybb_mcp_oauth_revoke_later, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</p><form method="post" action="mcp-oauth.php?action=authorize"><input type="hidden" name="my_post_key" value="'.$postKey.'"><input type="hidden" name="request" value="'.$token.'"><button class="approve" name="decision" value="approve">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_authorize, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button><button name="decision" value="deny">'.htmlspecialchars((string) $lang->mybb_mcp_oauth_deny, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'</button></form></main></body></html>';
         exit;
+    }
+
+    private function htmlError(string $message, int $status): never
+    {
+        global $lang;
+
+        http_response_code($status);
+        header('Content-Type: text/html; charset=utf-8');
+        $title = htmlspecialchars(
+            is_object($lang) && isset($lang->mybb_mcp_oauth_authorize_title)
+                ? (string) $lang->mybb_mcp_oauth_authorize_title
+                : 'OAuth Error',
+            ENT_QUOTES | ENT_SUBSTITUTE,
+            'UTF-8',
+        );
+        $safeMessage = htmlspecialchars($message, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        echo '<!doctype html><html lang="'.$this->htmlLanguage().'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'.$title.'</title><style>body{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#222}main{border:1px solid #d4a3a3;background:#fff8f8;border-radius:.6rem;padding:1.5rem}h1{margin-top:0;color:#991b1b}</style></head><body><main><h1>'.$title.'</h1><p>'.$safeMessage.'</p></main></body></html>';
+        exit;
+    }
+
+    private function htmlLanguage(): string
+    {
+        global $mybb;
+
+        $selected = (string) ($mybb->user['language'] ?? '');
+        if ($selected === '') {
+            $selected = (string) ($mybb->settings['bblanguage'] ?? 'english');
+        }
+
+        return strtolower($selected) === 'polish' ? 'pl' : 'en';
+    }
+
+    private function consumeRateLimit(string $bucket, int $limit, string $message): void
+    {
+        $limiter = new RateLimiter(MybbDatabase::fromGlobals());
+        $result = $limiter->consumeWithRetryAfter($bucket, $limit, 60);
+        if (!$result['allowed']) {
+            header('Retry-After: '.$result['retry_after']);
+            throw new OAuthException('invalid_request', $message, 429);
+        }
+    }
+
+    private function emitCorsHeaders(bool $preflight): void
+    {
+        header('Access-Control-Allow-Origin: *');
+        if ($preflight) {
+            header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+            header('Access-Control-Allow-Headers: Content-Type, Authorization, MCP-Protocol-Version');
+            header('Access-Control-Max-Age: 600');
+        }
     }
 
     private function requireFormPost(): void

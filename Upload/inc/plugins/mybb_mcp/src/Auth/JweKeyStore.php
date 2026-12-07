@@ -109,6 +109,107 @@ final class JweKeyStore
         return $this->directory.'/'.self::FILE_NAME;
     }
 
+    /**
+     * Generates and activates a new key while retaining existing keys for
+     * zero-downtime decryption of previously issued tokens.
+     */
+    public function rotate(): string
+    {
+        return $this->withLock(function (): string {
+            $ring = $this->load();
+            $kid = Base64Url::encode(random_bytes(16));
+            $rotated = $ring->withRotatedKey($kid, random_bytes(32), random_bytes(32), Clock::now());
+            $this->write($rotated);
+
+            return $kid;
+        });
+    }
+
+    /**
+     * Removes retired keys created strictly before the cutoff timestamp.
+     * Never removes the active key.
+     */
+    public function pruneRetired(int $olderThanTimestamp): int
+    {
+        return $this->withLock(function () use ($olderThanTimestamp): int {
+            $ring = $this->load();
+            $result = $ring->withoutRetiredKeys($olderThanTimestamp);
+            if ($result['pruned'] > 0) {
+                $this->write($result['ring']);
+            }
+
+            return $result['pruned'];
+        });
+    }
+
+    /** @return array{exists: bool, valid: bool, path: string, active_kid: ?string, key_count: int, active_created_at: ?int, error: ?string} */
+    public function status(): array
+    {
+        $path = $this->path();
+        if (!is_file($path)) {
+            return [
+                'exists' => false,
+                'valid' => false,
+                'path' => $path,
+                'active_kid' => null,
+                'key_count' => 0,
+                'active_created_at' => null,
+                'error' => 'Keyring file is missing.',
+            ];
+        }
+
+        try {
+            $ring = $this->load();
+            $meta = $ring->keysMetadata();
+            $activeKid = $ring->activeKid();
+
+            return [
+                'exists' => true,
+                'valid' => true,
+                'path' => $path,
+                'active_kid' => $activeKid,
+                'key_count' => count($meta),
+                'active_created_at' => $meta[$activeKid]['created_at'] ?? null,
+                'error' => null,
+            ];
+        } catch (JweKeyException $exception) {
+            return [
+                'exists' => true,
+                'valid' => false,
+                'path' => $path,
+                'active_kid' => null,
+                'key_count' => 0,
+                'active_created_at' => null,
+                'error' => $exception->getMessage(),
+            ];
+        }
+    }
+
+    /** @template T
+     *  @param callable(): T $callback
+     *  @return T
+     */
+    private function withLock(callable $callback): mixed
+    {
+        $this->ensureDirectory();
+        $lock = @fopen($this->path().'.lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+            throw new JweKeyException('The JWE keyring lock cannot be acquired.');
+        }
+
+        try {
+            @chmod($this->path().'.lock', 0600);
+
+            return $callback();
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
     private function ensureDirectory(): void
     {
         if (is_link($this->directory)) {

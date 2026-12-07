@@ -46,7 +46,7 @@ final class MybbSessionStore implements SessionStoreInterface
                 $this->database->update('sessions', ['payload' => $data, 'updated_at' => Clock::now()], "session_id='".$escaped."' AND owner_hash='".$this->database->escape($this->ownerHash)."'");
             }
         } else {
-            $this->database->update('sessions', ['payload' => $data, 'updated_at' => Clock::now()], "session_id='".$escaped."'");
+            $this->database->update('sessions', ['payload' => $data, 'updated_at' => Clock::now()], $this->where($id));
         }
 
         return true;

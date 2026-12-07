@@ -4,6 +4,11 @@ parameters:
         - Upload/inc/plugins/mybb_mcp/src
         - Upload/inc/plugins/mybb_mcp.php
         - Upload/inc/tasks/mybb_mcp_cleanup.php
+        - Upload/admin/modules/config/mybb_mcp.php
+        - Upload/mcp.php
+        - Upload/mcp-public.php
+        - Upload/mcp-oauth.php
+        - Upload/.well-known
         - tests
     bootstrapFiles:
         - tests/phpstan-bootstrap.php
@@ -11,6 +16,8 @@ parameters:
         analyse:
             - Upload/inc/plugins/mybb_mcp/vendor (?)
             - tests/phpstan-bootstrap.php
+            - tests/Support/MybbRuntimeStubs.php
+            - tests/fixtures
     treatPhpDocTypesAsCertain: false
     universalObjectCratesClasses:
         - MyBB

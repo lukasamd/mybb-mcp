@@ -26,36 +26,50 @@ use Nyholm\Psr7Server\ServerRequestCreator;
 
 final class Endpoint
 {
+    private const ALLOWED_METHODS = 'GET, POST, DELETE, OPTIONS';
+    private const ALLOWED_HEADERS = 'Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Protocol-Version, Mcp-Session-Id';
+    private const EXPOSED_HEADERS = 'Mcp-Session-Id, WWW-Authenticate';
+
     public function run(bool $public): void
     {
         if (!Settings::enabled() || ($public && !Settings::publicEnabled())) {
             $this->jsonError(503, 'server_disabled', 'The MCP endpoint is disabled.');
         }
 
+        if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
+            $this->emitCorsHeaders(true);
+            header('Cache-Control: no-store');
+            http_response_code(204);
+            exit;
+        }
+
         require_once MYBB_ROOT.'inc/functions_search.php';
         $database = MybbDatabase::fromGlobals();
         $oauth = OAuthService::fromGlobals();
-        $validator = new AccessTokenValidator($oauth);
         $context = UserContext::guest();
         $owner = 'public';
+        $validatedToken = null;
+        $rawToken = null;
 
         if (!$public) {
             $rawToken = $this->bearerToken();
             if ($rawToken === null) {
-                $this->unauthorized('A Bearer access token is required.');
+                $this->unauthorized('A Bearer access token is required.', false);
             }
             try {
-                $token = $oauth->validateAccessToken($rawToken);
+                $validatedToken = $oauth->validateAccessToken($rawToken);
             } catch (JweKeyException $exception) {
                 error_log('MyBB MCP token encryption is unavailable: '.$exception->getMessage());
                 $this->jsonError(503, 'server_unavailable', 'Token encryption is unavailable.');
             } catch (OAuthException $exception) {
-                $this->unauthorized($exception->getMessage());
+                $this->unauthorized($exception->getMessage(), true);
             }
-            $scopes = preg_split('/\s+/', trim((string) $token['scopes']), -1, PREG_SPLIT_NO_EMPTY) ?: [];
-            $context = new UserContext((int) $token['uid'], $scopes, (string) $token['client_id'], (string) $token['token_hash']);
+            $scopes = preg_split('/\s+/', trim((string) $validatedToken['scopes']), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            $context = new UserContext((int) $validatedToken['uid'], $scopes, (string) $validatedToken['client_id'], (string) $validatedToken['token_hash']);
             $owner = hash('sha256', $context->userId."\0".$context->clientId);
         }
+
+        $validator = new AccessTokenValidator($oauth, $validatedToken, $rawToken);
 
         try {
             (new IdentityLoader())->load($context->userId);
@@ -65,21 +79,22 @@ final class Endpoint
 
         $limiter = new RateLimiter($database);
         $bucket = 'request:'.get_ip().':'.$context->userId;
-        if (!$limiter->consume($bucket, Settings::requestLimit())) {
-            header('Retry-After: 60');
+        $limitResult = $limiter->consumeWithRetryAfter($bucket, Settings::requestLimit());
+        if (!$limitResult['allowed']) {
+            header('Retry-After: '.$limitResult['retry_after']);
             $this->jsonError(429, 'rate_limit_exceeded', 'The request rate limit has been exceeded.');
         }
 
         $psr17 = new Psr17Factory();
         $creator = new ServerRequestCreator($psr17, $psr17, $psr17, $psr17);
         $request = HttpRequestNormalizer::normalizeHost($creator->fromGlobals());
-        $boardHost = strtolower((string) parse_url(OAuthMetadata::boardUrl(), PHP_URL_HOST));
-        $allowedHosts = array_values(array_unique(array_filter(array_merge(
-            [$boardHost, 'localhost', '127.0.0.1', '[::1]'],
-            Settings::allowedHttpHosts(),
-        ))));
+        $allowedHosts = self::allowedHosts(OAuthMetadata::boardUrl(), Settings::allowedHttpHosts());
         $middleware = [
-            new CorsMiddleware(['*']),
+            new CorsMiddleware(
+                allowedOrigins: ['*'],
+                allowedMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+                exposedHeaders: [StreamableHttpTransport::SESSION_HEADER, 'WWW-Authenticate'],
+            ),
             new DnsRebindingProtectionMiddleware($allowedHosts, $psr17, $psr17),
             new ProtocolVersionMiddleware(null, $psr17, $psr17),
         ];
@@ -107,6 +122,30 @@ final class Endpoint
         }
     }
 
+    /** @param list<string> $additionalHosts
+     *  @return list<string>
+     */
+    public static function allowedHosts(string $boardUrl, array $additionalHosts = []): array
+    {
+        $boardHost = strtolower((string) parse_url($boardUrl, PHP_URL_HOST));
+        $hosts = $boardHost !== '' ? [$boardHost] : [];
+        if (in_array($boardHost, ['localhost', '127.0.0.1', '[::1]', ''], true)) {
+            $hosts = array_merge($hosts, ['localhost', '127.0.0.1', '[::1]']);
+        }
+
+        return array_values(array_unique(array_filter(array_merge($hosts, $additionalHosts))));
+    }
+
+    public static function wwwAuthenticateHeader(string $issuer, bool $includeError): string
+    {
+        $header = 'Bearer resource_metadata="'.$issuer.'?action=protected-resource-metadata"';
+        if ($includeError) {
+            $header .= ', error="invalid_token"';
+        }
+
+        return $header;
+    }
+
     private function bearerToken(): ?string
     {
         $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
@@ -117,18 +156,31 @@ final class Endpoint
         return null;
     }
 
-    private function unauthorized(string $description): never
+    private function unauthorized(string $description, bool $tokenPresented): never
     {
-        header('WWW-Authenticate: Bearer resource_metadata="'.OAuthMetadata::issuer().'?action=protected-resource-metadata", error="invalid_token"');
+        header('WWW-Authenticate: '.self::wwwAuthenticateHeader(OAuthMetadata::issuer(), $tokenPresented));
         $this->jsonError(401, 'invalid_token', $description);
     }
 
     private function jsonError(int $status, string $error, string $description): never
     {
+        $this->emitCorsHeaders(false);
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
         echo json_encode(['error' => $error, 'error_description' => $description], JSON_UNESCAPED_SLASHES);
         exit;
+    }
+
+    private function emitCorsHeaders(bool $preflight): void
+    {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Expose-Headers: '.self::EXPOSED_HEADERS);
+        if ($preflight) {
+            header('Access-Control-Allow-Methods: '.self::ALLOWED_METHODS);
+            header('Access-Control-Allow-Headers: '.self::ALLOWED_HEADERS);
+            header('Access-Control-Max-Age: 600');
+        }
     }
 }
